@@ -37,12 +37,15 @@ def render_page():
             if submit:
                 # Use the existing demo authentication logic
                 try:
+                    from frontend.components import api_client
                     from frontend.components.api_client import login_user
                     token = login_user(email, password)
                     if token:
                         st.session_state.token = token
                         st.session_state.app_mode = "hr_portal"
                         st.session_state.hr_email = email
+                        profile = api_client.get_current_hr_user()
+                        st.session_state.hr_name = (profile or {}).get("name") or "HR Recruitment Team"
                         # Clear public page routing state to let app.py show the HR dashboard
                         if "public_page" in st.session_state:
                             del st.session_state.public_page

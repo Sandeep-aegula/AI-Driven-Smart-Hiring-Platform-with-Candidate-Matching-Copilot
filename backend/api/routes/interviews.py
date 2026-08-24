@@ -1,6 +1,8 @@
 from __future__ import annotations
 import logging
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from backend.api.hr_identity import HRIdentity, get_hr_identity
 
 from backend.schemas.entities import InterviewCreate, InterviewFeedback, InterviewQuestionsRequest, InterviewQuestionsResponse, InterviewEmailDraftRequest, EmailSendRequest, EmailRecord, InterviewDecisionRequest
 from backend.database.data_store import data_store
@@ -116,7 +118,11 @@ async def log_interview_feedback(interview_id: int, payload: InterviewFeedback):
 
 
 @router.post("/{interview_id}/generate-email")
-async def generate_interview_email(interview_id: int, payload: InterviewEmailDraftRequest):
+async def generate_interview_email(
+    interview_id: int,
+    payload: InterviewEmailDraftRequest,
+    identity: HRIdentity = Depends(get_hr_identity),
+):
     iv = await data_store.get_interview(interview_id)
     if not iv:
         raise HTTPException(status_code=404, detail="Interview not found")
@@ -126,8 +132,11 @@ async def generate_interview_email(interview_id: int, payload: InterviewEmailDra
     if not candidate or not job:
         raise HTTPException(status_code=404, detail="Candidate or Job not found")
         
+    identity = identity.merged_with(payload.hr_email, payload.hr_name)
     try:
-        return await draft_interview_email(candidate, job, iv, payload.email_mode)
+        return await draft_interview_email(
+            candidate, job, iv, payload.email_mode, hr_email=identity.email, hr_name=identity.name
+        )
     except Exception as exc:
         logger.error(f"Email draft error: {exc}")
         raise HTTPException(status_code=500, detail=str(exc))

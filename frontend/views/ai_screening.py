@@ -66,7 +66,7 @@ else:
 
     # 2. Trigger Evaluation
     if st.button("🤖 Run AI Match Analysis", type="primary", width="stretch"):
-        with st.spinner("Ollama qwen2.5-coder:7b is running evaluation... This may take up to 20 seconds..."):
+        with st.spinner("AI is running the match evaluation... This may take a moment..."):
             result = api_client.screen_candidate(candidate_id, job_id)
             if result:
                 st.session_state[f"screening_res_{candidate_id}_{job_id}"] = result

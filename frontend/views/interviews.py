@@ -86,7 +86,7 @@ def render_question_generator(interview_options: list[dict]):
         regenerate_clicked = st.button("Regenerate", disabled=job_unresolved, key=f"regenerate_questions_{selected_id}")
 
     if generate_clicked or regenerate_clicked:
-        with st.spinner("Qwen2.5-Coder is generating interview questions..."):
+        with st.spinner("AI is generating interview questions... This may take a moment..."):
             response = api_client.generate_interview_questions(
                 selected_id, round_type, difficulty, int(count), regenerate=regenerate_clicked
             )

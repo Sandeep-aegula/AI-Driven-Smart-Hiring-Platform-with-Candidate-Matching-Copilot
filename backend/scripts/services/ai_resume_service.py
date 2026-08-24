@@ -2,12 +2,13 @@ import json
 import logging
 import httpx
 from typing import Optional, Dict, Any
+from backend.scripts.services.ollama_semaphore import OLLAMA_SEMAPHORE
 
 logger = logging.getLogger(__name__)
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
-OLLAMA_MODEL = "qwen2.5-coder:7b"
-TIMEOUT_SECONDS = 30.0
+OLLAMA_MODEL = "gemma3:4b"
+TIMEOUT_SECONDS = 240.0
 
 async def parse_resume_to_json(raw_text: str) -> dict:
     """Parse raw resume text into a structured JSON profile."""
@@ -74,19 +75,20 @@ async def _call_ollama_with_retry(prompt: str, retries: int = 1) -> dict:
     
     for attempt in range(retries + 1):
         try:
-            async with httpx.AsyncClient() as client:
-                response = await client.post(OLLAMA_URL, json=payload, timeout=TIMEOUT_SECONDS)
-                response.raise_for_status()
-                
-                result = response.json()
-                content = result.get("response", "{}").strip()
-                
-                if content.startswith("```json"):
-                    content = content[7:]
-                if content.endswith("```"):
-                    content = content[:-3]
-                    
-                return json.loads(content)
+            async with OLLAMA_SEMAPHORE:
+                async with httpx.AsyncClient() as client:
+                    response = await client.post(OLLAMA_URL, json=payload, timeout=TIMEOUT_SECONDS)
+                    response.raise_for_status()
+
+                    result = response.json()
+                    content = result.get("response", "{}").strip()
+
+                    if content.startswith("```json"):
+                        content = content[7:]
+                    if content.endswith("```"):
+                        content = content[:-3]
+
+                    return json.loads(content)
                 
         except httpx.TimeoutException:
             if attempt < retries:

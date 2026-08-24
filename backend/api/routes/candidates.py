@@ -3,15 +3,17 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from backend.schemas.entities import CandidateCreate, CandidateRead, CompareCandidatesRequest, EmailDraftRequest, EmailSendRequest, EmailRecord
+from backend.schemas.entities import CandidateCreate, CandidateRead, CompareCandidatesRequest, EmailDraftRequest, EmailSendRequest, EmailRecord, ApplicationCreate
 from backend.database.data_store import data_store
 from backend.scripts.services.ai_candidate_service import generate_ranking_explanation, analyze_skill_gap, compare_candidates
 from backend.scripts.services.ai_email_service import draft_candidate_email
 from backend.scripts.services.emailer import send_custom_email
+from backend.api.hr_identity import HRIdentity, get_hr_identity
+from backend.scripts.services.email_identity import ensure_signature
 from backend.database.session import get_db_session
 from backend.models.entities import Candidate, Application, Job, Resume, ResumeParseResult, ApplicationScore, Communication
 
@@ -419,6 +421,35 @@ async def status_candidate(candidate_id: int, status: str) -> CandidateRead:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@router.post("/{candidate_id}/apply")
+async def apply_candidate_to_job(candidate_id: int, job_id: int) -> dict:
+    """Link an existing candidate to a job by creating an application.
+
+    Exists mainly to fix candidates who ended up with a profile but no
+    application at all — e.g. ones uploaded through the internal resume
+    upload feature before it was fixed to create the application itself.
+    """
+    candidate = await data_store.get_candidate(candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+    job = await data_store.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    existing = [a for a in candidate.get("applications", []) if a.get("job_id") == job_id]
+    if existing:
+        raise HTTPException(status_code=400, detail="This candidate already has an application for that job.")
+
+    application = await data_store.create_application(ApplicationCreate(
+        candidate_id=candidate_id,
+        job_id=job_id,
+        status="Applied",
+        match_score=candidate.get("match_score", 0),
+        ai_summary=candidate.get("summary", ""),
+    ))
+    return application
+
+
 # --- AI Endpoints ---
 
 async def _get_job_context_for_candidate(candidate_id: int) -> dict:
@@ -440,16 +471,20 @@ async def get_candidate_rank(candidate_id: int):
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
 
-    if "ranking_explanation" in candidate:
+    # Truthy check, not key-existence -- ranking_explanation is now a real
+    # column on every candidate row, so the key is always present even when
+    # nothing has been generated yet (empty string).
+    if candidate.get("ranking_explanation"):
         return {"ranking_explanation": candidate["ranking_explanation"]}
 
     try:
         job = await _get_job_context_for_candidate(candidate_id)
         explanation = await generate_ranking_explanation(candidate, job)
 
-        if data_store._candidates_by_id.get(candidate_id):
-            data_store._candidates_by_id[candidate_id]["ranking_explanation"] = explanation
-            await data_store._save()
+        async with get_db_session() as db:
+            row = await db.get(Candidate, candidate_id)
+            if row:
+                row.ranking_explanation = explanation
 
         return {"ranking_explanation": explanation}
     except Exception as e:
@@ -463,16 +498,17 @@ async def get_candidate_skill_gap(candidate_id: int):
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
 
-    if "skill_gap_analysis" in candidate:
+    if candidate.get("skill_gap_analysis"):
         return candidate["skill_gap_analysis"]
 
     try:
         job = await _get_job_context_for_candidate(candidate_id)
         gap = await analyze_skill_gap(candidate, job)
 
-        if data_store._candidates_by_id.get(candidate_id):
-            data_store._candidates_by_id[candidate_id]["skill_gap_analysis"] = gap
-            await data_store._save()
+        async with get_db_session() as db:
+            row = await db.get(Candidate, candidate_id)
+            if row:
+                row.skill_gap_analysis = gap
 
         return gap
     except Exception as e:
@@ -502,35 +538,50 @@ async def compare_multiple_candidates(payload: CompareCandidatesRequest):
 
 
 @router.post("/{candidate_id}/generate-email")
-async def draft_candidate_email_route(candidate_id: int, payload: EmailDraftRequest):
+async def draft_candidate_email_route(
+    candidate_id: int,
+    payload: EmailDraftRequest,
+    identity: HRIdentity = Depends(get_hr_identity),
+):
     candidate = await data_store.get_candidate(candidate_id)
     job = await data_store.get_job(payload.job_id)
     if not candidate or not job:
         raise HTTPException(status_code=404, detail="Candidate or Job not found")
 
+    identity = identity.merged_with(payload.hr_email, payload.hr_name)
     try:
-        return await draft_candidate_email(candidate, job, payload.email_type)
+        return await draft_candidate_email(
+            candidate, job, payload.email_type, hr_email=identity.email, hr_name=identity.name
+        )
     except Exception as e:
         logger.error(f"Email draft error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/{candidate_id}/send-email", response_model=EmailRecord)
-async def send_candidate_email(candidate_id: int, payload: EmailSendRequest):
+async def send_candidate_email(
+    candidate_id: int,
+    payload: EmailSendRequest,
+    identity: HRIdentity = Depends(get_hr_identity),
+):
     candidate = await data_store.get_candidate(candidate_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
 
     # Actually send the email via SMTP (with Sent folder support)
+    identity = identity.merged_with(payload.hr_email, payload.hr_name)
     email_sent = False
     recipient_email = candidate.get("email", "").strip()
+    body = ensure_signature(payload.body, identity.email, identity.name)
     if recipient_email:
         try:
             email_sent = send_custom_email(
                 subject=payload.subject,
-                body=payload.body,
+                body=body,
                 recipient=recipient_email,
-                sender=settings.smtp_from_email
+                sender=identity.email,
+                sender_name=identity.name,
+                reply_to=identity.email,
             )
         except Exception as e:
             logger.error(f"Failed to send email to {recipient_email}: {e}")
@@ -541,7 +592,7 @@ async def send_candidate_email(candidate_id: int, payload: EmailSendRequest):
     return await data_store.add_email_history(
         candidate_id,
         payload.subject,
-        payload.body,
+        body,
         status=status,
         email_type=payload.email_type if hasattr(payload, 'email_type') else "",
         draft_saved=False

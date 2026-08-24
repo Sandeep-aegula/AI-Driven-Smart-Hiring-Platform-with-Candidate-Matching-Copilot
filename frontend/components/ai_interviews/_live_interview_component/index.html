@@ -516,15 +516,37 @@ function speakQuestion(text) {
   setQuestionText(text);
   els.responseLabel.innerHTML = "Your Response";
   renderResponse("", "Listen to the question...");
+
+  let listeningStarted = false;
+  const beginListening = () => {
+    if (listeningStarted) return;
+    listeningStarted = true;
+    startListening();
+  };
+
+  // Safety net: speechSynthesis's onend/onerror are known to sometimes
+  // never fire at all in Chrome -- most reliably reproduced right after a
+  // fullscreen transition, which is exactly what happens immediately
+  // before this call on question 1 (the gate button's click handler enters
+  // fullscreen, then speaks the first question in the same tick). If
+  // neither event fires, startListening() -- and with it the mic AND the
+  // 5s/10s silence timers -- would never start, leaving the interview
+  // stuck on that question forever with nothing able to time it out. Estimate
+  // a generous max speaking duration from the text length and force
+  // listening to begin anyway if we're still waiting past that point.
+  const estimatedSpeechMs = Math.max(4000, text.split(/\s+/).length * 450) + 3000;
+  const watchdog = setTimeout(beginListening, estimatedSpeechMs);
+
   try {
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(text);
     utter.rate = 1.0;
-    utter.onend = () => setTimeout(startListening, POST_SPEECH_SETTLE_MS);
-    utter.onerror = () => setTimeout(startListening, POST_SPEECH_SETTLE_MS);
+    utter.onend = () => { clearTimeout(watchdog); setTimeout(beginListening, POST_SPEECH_SETTLE_MS); };
+    utter.onerror = () => { clearTimeout(watchdog); setTimeout(beginListening, POST_SPEECH_SETTLE_MS); };
     window.speechSynthesis.speak(utter);
   } catch (e) {
-    startListening();
+    clearTimeout(watchdog);
+    beginListening();
   }
 }
 

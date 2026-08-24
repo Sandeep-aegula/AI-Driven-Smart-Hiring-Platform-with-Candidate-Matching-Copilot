@@ -24,6 +24,7 @@ def _to_dict(session_row: AIInterviewSession) -> dict:
         "target_question_count": session_row.target_question_count,
         "result": session_row.result,
         "final_evaluation": session_row.final_evaluation,
+        "updated_at": session_row.updated_at.isoformat() if session_row.updated_at else None,
     }
 
 
@@ -103,6 +104,28 @@ async def complete_session(session_id: int, result: str, final_evaluation: dict)
         row.status = "completed"
         row.result = result
         row.final_evaluation = final_evaluation
+        await db.flush()
+        await db.refresh(row)
+        return _to_dict(row)
+
+
+async def mark_session_abandoned(session_id: int) -> dict:
+    """Finalize an in_progress session as a FAIL, the same way a normally-
+    completed interview is finalized. There is no grace period -- this is
+    called the moment anything tries to touch an in_progress session again
+    (a resume attempt or a fresh restart), since leaving mid-interview for
+    ANY reason (refresh, closed tab, navigated away) is never allowed to
+    just pick back up where it left off."""
+    async with get_db_session() as db:
+        row = await db.get(AIInterviewSession, session_id)
+        if not row:
+            raise ValueError("AI interview session not found")
+        row.status = "completed"
+        row.result = "FAIL"
+        row.final_evaluation = {
+            "result": "FAIL",
+            "notes": "Interview was left in progress and could not be resumed.",
+        }
         await db.flush()
         await db.refresh(row)
         return _to_dict(row)

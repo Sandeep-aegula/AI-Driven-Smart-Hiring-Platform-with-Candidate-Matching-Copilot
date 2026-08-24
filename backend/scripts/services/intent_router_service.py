@@ -4,11 +4,12 @@ import httpx
 from pydantic import BaseModel
 
 from backend.scripts.services.copilot_context_service import get_system_context
+from backend.scripts.services.ollama_semaphore import OLLAMA_SEMAPHORE
 
 logger = logging.getLogger(__name__)
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "qwen2.5-coder:7b"
+MODEL_NAME = "gemma3:4b"
 
 class CopilotResponse(BaseModel):
     reply: str
@@ -55,31 +56,32 @@ async def process_copilot_message(message: str, history: list[dict]) -> CopilotR
     """
     
     try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                OLLAMA_URL,
-                json={
-                    "model": MODEL_NAME,
-                    "prompt": prompt,
-                    "format": "json",
-                    "stream": False,
-                    "options": {"temperature": 0.2}
-                },
-                timeout=45.0
-            )
-            
-            if resp.status_code == 200:
-                data = resp.json()
-                response_text = data.get("response", "{}")
-                parsed = json.loads(response_text)
-                return CopilotResponse(
-                    reply=parsed.get("reply", "I processed your request."),
-                    action_required=parsed.get("action_required", False),
-                    action_type=parsed.get("action_type"),
-                    action_payload=parsed.get("action_payload")
+        async with OLLAMA_SEMAPHORE:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    OLLAMA_URL,
+                    json={
+                        "model": MODEL_NAME,
+                        "prompt": prompt,
+                        "format": "json",
+                        "stream": False,
+                        "options": {"temperature": 0.2}
+                    },
+                    timeout=240.0
                 )
-            else:
-                return CopilotResponse(reply="I'm having trouble connecting to my AI core.")
+
+                if resp.status_code == 200:
+                    data = resp.json()
+                    response_text = data.get("response", "{}")
+                    parsed = json.loads(response_text)
+                    return CopilotResponse(
+                        reply=parsed.get("reply", "I processed your request."),
+                        action_required=parsed.get("action_required", False),
+                        action_type=parsed.get("action_type"),
+                        action_payload=parsed.get("action_payload")
+                    )
+                else:
+                    return CopilotResponse(reply="I'm having trouble connecting to my AI core.")
                 
     except Exception as e:
         logger.error(f"Copilot inference error: {e}")

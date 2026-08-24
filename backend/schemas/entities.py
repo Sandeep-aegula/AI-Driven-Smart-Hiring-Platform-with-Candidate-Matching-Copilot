@@ -129,10 +129,14 @@ class CommunicationDraftRequest(BaseModel):
     interview_id: int | None = None
     sender_name: str = ""
     reply_to_email: str = ""
+    hr_email: str = ""
+    hr_name: str = ""
 
 
 class CommunicationDraftGenerateRequest(BaseModel):
     regenerate: bool = False
+    hr_email: str = ""
+    hr_name: str = ""
 
 
 class CommunicationDraftUpdateRequest(BaseModel):
@@ -143,6 +147,8 @@ class CommunicationDraftUpdateRequest(BaseModel):
 class CommunicationBulkDraftRequest(BaseModel):
     communication_ids: list[int] = Field(default_factory=list)
     regenerate: bool = False
+    hr_email: str = ""
+    hr_name: str = ""
 
 
 class CommunicationDraftResponse(BaseModel):
@@ -173,16 +179,22 @@ class CommunicationSendRequest(BaseModel):
     interview_id: int | None = None
     sender_name: str = ""
     reply_to_email: str = ""
+    hr_email: str = ""
+    hr_name: str = ""
 
 
 class EmailDraftRequest(BaseModel):
     email_type: str
     job_id: int
+    hr_email: str = ""
+    hr_name: str = ""
 
 
 class EmailSendRequest(BaseModel):
     subject: str
     body: str
+    hr_email: str = ""
+    hr_name: str = ""
 
 
 class EmailRecord(BaseModel):
@@ -338,6 +350,8 @@ class InterviewQuestionsResponse(BaseModel):
 
 class InterviewEmailDraftRequest(BaseModel):
     email_mode: str
+    hr_email: str = ""
+    hr_name: str = ""
 
 
 class ProjectRecord(BaseModel):

@@ -1,3 +1,4 @@
+import logging
 import uuid
 import asyncio
 import aiofiles
@@ -9,10 +10,11 @@ from backend.core.config import settings
 from backend.database.session import get_db_session
 from backend.database.data_store import data_store
 from backend.models.entities import ResumeData
-from backend.schemas.entities import CandidateCreate, CandidateRead, BatchUploadStatus, ResumeDraftResponse
+from backend.schemas.entities import CandidateCreate, CandidateRead, BatchUploadStatus, ResumeDraftResponse, ApplicationCreate
 from backend.scripts.services.resume_parser_service import extract_text_from_document
 from backend.scripts.services.ai_resume_service import parse_resume_to_json, evaluate_candidate_match
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5MB
@@ -21,8 +23,11 @@ ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
 # In-memory tracker for bulk uploads
 _batch_jobs = {}
 
-# Semaphore to limit Ollama concurrency
-_ai_semaphore = asyncio.Semaphore(5)
+# Ollama concurrency is gated globally now (see
+# backend/scripts/services/ollama_semaphore.py, used inside
+# ai_resume_service.py's own Ollama calls below) so every feature -- not
+# just resume uploads -- serializes against the single CPU-bound Ollama
+# instance. No local semaphore needed here anymore.
 
 def validate_file(file: UploadFile) -> str:
     ext = Path(file.filename).suffix.lower()
@@ -41,34 +46,24 @@ async def process_single_resume(file: UploadFile, job_id: Optional[int] = None) 
     if not raw_text.strip():
         raise ValueError(f"No text extracted from {file.filename}.")
         
-    async with _ai_semaphore:
-        try:
-            parsed_json = await parse_resume_to_json(raw_text)
-            
-            if job_id:
-                job = await data_store.get_job(job_id)
-                if job:
-                    job_reqs = {
-                        "title": job.get("title"),
-                        "experience": job.get("experience_required"),
-                        "required_skills": job.get("requirements", []) + job.get("required_skills", []),
-                        "preferred_skills": job.get("preferred_skills", [])
-                    }
-                    eval_result = await evaluate_candidate_match(parsed_json, job_reqs)
-                    parsed_json.update(eval_result)
-        except Exception as e:
-            # Fallback if AI fails: save what we have as raw text
+    try:
+        parsed_json = await parse_resume_to_json(raw_text)
+
+        if job_id:
+            job = await data_store.get_job(job_id)
+            if job:
+                job_reqs = {
+                    "title": job.get("title"),
+                    "experience": job.get("experience_required"),
+                    "required_skills": job.get("requirements", []) + job.get("required_skills", []),
+                    "preferred_skills": job.get("preferred_skills", [])
+                }
+                eval_result = await evaluate_candidate_match(parsed_json, job_reqs)
+                parsed_json.update(eval_result)
+    except Exception as e:
+        # Fallback if AI fails: save what we have as raw text
             parsed_json = {"name": Path(file.filename).stem, "summary": "AI analysis pending/failed. See raw text.", "error": str(e)}
 
-    # We must save a candidate draft now so it has an ID
-    cand = await data_store.upsert_candidate_from_resume(
-        type('obj', (object,), parsed_json)(),  # Quick hack to pass dict as obj since data_store expects obj.name
-        default_title="Applicant"
-    )
-    
-    # Actually, data_store expects a Pydantic model for upsert_candidate_from_resume (it accesses parsed.name etc)
-    # Let's just create the candidate directly
-    # Better: modify the dict to include the parsed fields, then create CandidateCreate
     payload = CandidateCreate(
         name=parsed_json.get("name") or Path(file.filename).stem,
         email=parsed_json.get("email") or f"{uuid.uuid4().hex[:8]}@example.com",
@@ -83,7 +78,7 @@ async def process_single_resume(file: UploadFile, job_id: Optional[int] = None) 
     )
     
     cand = await data_store.create_candidate(payload)
-    
+
     # Save the resume record to tie raw text
     await data_store.store_resume_record(
         candidate_id=cand["id"],
@@ -93,7 +88,23 @@ async def process_single_resume(file: UploadFile, job_id: Optional[int] = None) 
         parsed=parsed_json,
         raw_text=raw_text
     )
-    
+
+    # Uploading a resume "for" a job only meant something if it actually
+    # created an application — without this, the candidate ends up an orphan
+    # profile with no job link at all, and things like interview scheduling
+    # (which need an application to attach to) have nothing to work with.
+    if job_id:
+        try:
+            await data_store.create_application(ApplicationCreate(
+                candidate_id=cand["id"],
+                job_id=job_id,
+                status="Applied",
+                match_score=parsed_json.get("match_score", 0),
+                ai_summary=parsed_json.get("resume_summary", parsed_json.get("summary", "")),
+            ))
+        except Exception:
+            logger.exception("Failed to create application for candidate %s / job %s", cand["id"], job_id)
+
     return {"candidate": cand, "raw_text": raw_text, "parsed_json": parsed_json}
 
 
@@ -120,6 +131,7 @@ async def background_batch_process(batch_id: str, files: List[UploadFile], job_i
             await process_single_resume(file, job_id)
             _batch_jobs[batch_id]["successful"] += 1
         except Exception:
+            logger.exception("Bulk upload: failed to process %s", file.filename)
             _batch_jobs[batch_id]["failed"] += 1
         finally:
             _batch_jobs[batch_id]["processed_files"] += 1
@@ -229,11 +241,10 @@ async def parse_resume_text(text: str = Form(...), filename: str = Form("pasted_
         if not raw_text.strip():
             raise ValueError("No text provided.")
             
-        async with _ai_semaphore:
-            try:
-                parsed_json = await parse_resume_to_json(raw_text)
-            except Exception as e:
-                parsed_json = {"name": filename, "summary": "AI analysis pending/failed. See raw text.", "error": str(e)}
+        try:
+            parsed_json = await parse_resume_to_json(raw_text)
+        except Exception as e:
+            parsed_json = {"name": filename, "summary": "AI analysis pending/failed. See raw text.", "error": str(e)}
         
         # Create candidate
         payload = CandidateCreate(

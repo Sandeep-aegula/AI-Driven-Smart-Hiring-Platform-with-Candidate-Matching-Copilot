@@ -97,6 +97,7 @@ def _render_candidates_list():
             {
                 "App ID": c.get("application_id", ""),
                 "ID": c.get("id", ""),
+                "JobID": c.get("job_id"),
                 "Email": c.get("email", ""),
                 "Job": c.get("job_title", ""),
                 "Match": f"{matching_app.get('match_score', c.get('match_score', 0))}%",
@@ -108,8 +109,10 @@ def _render_candidates_list():
             }
         )
     df = pd.DataFrame(df_data)
-    # Ensure App ID is the first column for shortlist; keep ID as secondary reference
-    df = df[["App ID", "ID", "Email", "Job", "Match", "Name", "Status", "Experience", "Rec", "Updated"]]
+    # Ensure App ID is the first column for shortlist; keep ID as secondary reference.
+    # JobID rides along (hidden) so "Compare Selected" can tell whether the
+    # selected rows share a job without requiring the Job Filter to be preset.
+    df = df[["App ID", "ID", "JobID", "Email", "Job", "Match", "Name", "Status", "Experience", "Rec", "Updated"]]
 
     event = st.dataframe(
         df,
@@ -120,6 +123,7 @@ def _render_candidates_list():
         column_config={
             "App ID": st.column_config.NumberColumn(width="small"),
             "ID": st.column_config.NumberColumn(width="small"),
+            "JobID": None,
             "Email": st.column_config.TextColumn(width="medium"),
             "Job": st.column_config.TextColumn(width="medium"),
             "Match": st.column_config.TextColumn(width="small"),
@@ -144,36 +148,58 @@ def _render_candidates_list():
             disabled=len(selected_rows) < 2 or len(selected_rows) > 4,
             width="stretch",
         ):
-            if job_filter == 0:
-                st.error("Please select a specific Job Filter first to compare candidates.")
+            # Derive the job to compare against from the selected candidates
+            # themselves (their JobID column) rather than requiring the Job
+            # Filter dropdown to be preset — candidates already share a job
+            # in the common case, so don't make the user say it twice.
+            selected_job_ids = {
+                int(jid) for jid in df.iloc[selected_rows]["JobID"] if pd.notna(jid)
+            }
+            if len(selected_job_ids) == 0:
+                st.error("Selected candidates aren't linked to any job, so they can't be compared.")
+            elif len(selected_job_ids) > 1:
+                st.error(
+                    "Selected candidates belong to different jobs. "
+                    "Please select candidates who applied to the same job."
+                )
             else:
                 st.session_state.compare_cands = [int(df.iloc[r]["ID"]) for r in selected_rows]
-                st.session_state.compare_job_id = job_filter
+                st.session_state.compare_job_id = selected_job_ids.pop()
                 st.session_state.compare_mode = True
                 st.rerun()
     with c3:
         shortlist_disabled = len(selected_rows) == 0
         # Check if any selected candidates are in non-shortlistable status
         non_shortlistable_selected = False
+        # Candidates without an application record have no App ID (NaN in the
+        # dataframe) and can't be shortlisted — there's nothing to shortlist.
+        missing_app_id_selected = False
         if selected_rows:
             for r in selected_rows:
                 candidate_status = df.iloc[r]["Status"].strip().lower()
                 # st.caption(f"DEBUG status = '{candidate_status}' (len={len(candidate_status)})")
                 if candidate_status not in SHORTLISTABLE_CANDIDATE_STATUSES:
                     non_shortlistable_selected = True
-                    break
-        if non_shortlistable_selected:
+                if pd.isna(df.iloc[r]["App ID"]):
+                    missing_app_id_selected = True
+        if non_shortlistable_selected or missing_app_id_selected:
             shortlist_disabled = True
         shortlist_label = (
             f"Shortlist Selected ({len(selected_rows)})" if selected_rows else "Shortlist Selected"
         )
+        if missing_app_id_selected:
+            shortlist_help = "One or more selected candidates have no application on file and can't be shortlisted."
+        elif non_shortlistable_selected:
+            shortlist_help = "Cannot shortlist candidates that are already Hired, Rejected, Shortlisted, or Interviewed"
+        else:
+            shortlist_help = None
         if st.button(
             shortlist_label,
             disabled=shortlist_disabled,
             width="stretch",
-            help="Cannot shortlist candidates that are already Hired, Rejected, Shortlisted, or Interviewed" if non_shortlistable_selected else None,
+            help=shortlist_help,
         ):
-            selected_app_ids = [int(df.iloc[r]["App ID"]) for r in selected_rows]
+            selected_app_ids = [int(df.iloc[r]["App ID"]) for r in selected_rows if pd.notna(df.iloc[r]["App ID"])]
             with st.spinner(f"Shortlisting {len(selected_app_ids)} candidate(s)..."):
                 result = api_client.shortlist_bulk(selected_app_ids)
                 if result and result.get("success"):
@@ -204,16 +230,40 @@ def _render_compare_view():
     st.button("← Back to List", on_click=lambda: st.session_state.update({"compare_mode": False}))
     st.markdown("### Candidate Comparison")
 
-    with st.spinner("AI is analyzing and comparing candidates..."):
-        res = api_client.compare_candidates(
-            st.session_state.compare_cands,
-            st.session_state.compare_job_id,
-        )
-    if not res:
-        st.error("Comparison failed.")
+    # Cache the result under a key tied to this exact candidate set + job so
+    # it survives navigating to another module and back (or any other
+    # rerun) instead of paying for a fresh, slow AI call every single time
+    # this view renders. Only an explicit "Regenerate" click discards it.
+    cand_key = "-".join(str(c) for c in sorted(st.session_state.compare_cands))
+    rkey = f"compare_result_{cand_key}_{st.session_state.compare_job_id}"
+
+    if rkey not in st.session_state:
+        with st.spinner("AI is analyzing and comparing candidates..."):
+            st.session_state[rkey] = api_client.compare_candidates(
+                st.session_state.compare_cands,
+                st.session_state.compare_job_id,
+            )
+
+    res = st.session_state.get(rkey)
+    if not res or res.get("error"):
+        st.error(f"Comparison failed: {res.get('error')}" if res and res.get("error") else "Comparison failed.")
+        if st.button("Retry"):
+            st.session_state.pop(rkey, None)
+            st.rerun()
         return
 
     table = res.get("comparison_table", [])
+    if not table:
+        st.warning("AI returned no comparison data. Please try again.")
+        if st.button("Retry"):
+            st.session_state.pop(rkey, None)
+            st.rerun()
+        return
+
+    if st.button("🔄 Regenerate Comparison"):
+        st.session_state.pop(rkey, None)
+        st.rerun()
+
     cols = st.columns(len(table))
     for i, col in enumerate(cols):
         with col:
@@ -471,7 +521,7 @@ def _render_candidate_profile(candidate_id: int):
                         res = api_client.generate_candidate_email(
                             candidate_id, email_type, job_id
                         )
-                    if res:
+                    if res and not res.get("error"):
                         st.session_state[f"email_subj_{candidate_id}"] = res.get(
                             "subject", ""
                         )
@@ -479,7 +529,8 @@ def _render_candidate_profile(candidate_id: int):
                             "body", ""
                         )
                     else:
-                        st.error("Failed to generate draft.")
+                        reason = res.get("error") if res else "Unknown error"
+                        st.error(f"Failed to generate draft: {reason}")
 
             with c2:
                 subj_key = f"email_subj_{candidate_id}"
@@ -509,7 +560,7 @@ def _render_candidate_profile(candidate_id: int):
                 st.write("No emails sent yet.")
             for msg in history:
                 with st.expander(
-                    f"{msg.get('sent_at', '')[:10]} - {msg.get('subject', 'No Subject')} ({msg.get('status', '')})"
+                    f"{msg.get('sent_at', '')[:10]} - {msg.get('subject') or 'No Subject'} ({msg.get('status') or 'Unknown'})"
                 ):
                     st.write(msg.get("body", ""))
 

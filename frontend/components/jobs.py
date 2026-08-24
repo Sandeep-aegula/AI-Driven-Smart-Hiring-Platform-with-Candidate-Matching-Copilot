@@ -126,7 +126,7 @@ def _render_manual_entry():
             
         c1, c2 = st.columns(2)
         with c1:
-            if st.button("💾 Save Job Posting", type="primary", width="stretch"):
+            if st.button("💾 Save Job Posting", type="primary", width="stretch", key="manual_save_job_btn"):
                 if not description:
                     st.error("Job Description Summary cannot be empty.")
                 else:
@@ -147,7 +147,7 @@ def _render_manual_entry():
                     else:
                         st.error("Failed to save job posting.")
         with c2:
-            if st.button("Cancel & Clear", width="stretch"):
+            if st.button("Cancel & Clear", width="stretch", key="manual_cancel_job_btn"):
                 st.session_state.manual_job_state = "input"
                 st.session_state.manual_job_payload = {}
                 st.session_state.manual_job_draft = {}
@@ -171,7 +171,7 @@ def _render_ai_upload():
         
     if uploaded_file and not st.session_state.ai_draft_generated:
         if st.button("🪄 Generate with AI", type="primary"):
-            with st.spinner("AI is analyzing document and drafting job description... (up to 30s)"):
+            with st.spinner("AI is analyzing the document and drafting a job description... This may take a moment..."):
                 bytes_data = uploaded_file.getvalue()
                 res = api_client.upload_and_generate_jd(bytes_data, uploaded_file.name)
                 if res and "draft" in res:
@@ -210,7 +210,7 @@ def _render_ai_upload():
         
         c1, c2, c3 = st.columns(3)
         with c1:
-            if st.button("💾 Save Job Posting", type="primary", width="stretch"):
+            if st.button("💾 Save Job Posting", type="primary", width="stretch", key="ai_save_job_btn"):
                 if not title or not department or not new_draft["required_skills"] or not new_draft["job_description"]:
                     st.error("Please fill in all required fields (*).")
                 else:
@@ -259,7 +259,7 @@ def _render_ai_upload():
                     else:
                         st.error("Failed to regenerate draft.")
         with c3:
-            if st.button("Cancel & Clear", width="stretch"):
+            if st.button("Cancel & Clear", width="stretch", key="ai_cancel_job_btn"):
                 st.session_state.ai_draft_generated = False
                 st.session_state.ai_draft_data = None
                 st.session_state.ai_raw_text = None

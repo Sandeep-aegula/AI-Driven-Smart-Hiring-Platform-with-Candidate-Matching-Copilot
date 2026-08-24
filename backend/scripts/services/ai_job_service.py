@@ -5,12 +5,13 @@ import httpx
 from fastapi import HTTPException
 from pydantic import ValidationError
 from backend.schemas.entities import AIGeneratedJobDraft
+from backend.scripts.services.ollama_semaphore import OLLAMA_SEMAPHORE
 
 logger = logging.getLogger(__name__)
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
-OLLAMA_MODEL = "qwen2.5-coder:7b"
-TIMEOUT_SECONDS = 30.0
+OLLAMA_MODEL = "gemma3:4b"
+TIMEOUT_SECONDS = 240.0
 
 def parse_document(file_bytes: bytes, filename: str) -> str:
     """Extract text from PDF, DOCX, or TXT."""
@@ -105,12 +106,13 @@ async def _call_ollama(prompt: str) -> dict:
     }
     
     try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(OLLAMA_URL, json=payload, timeout=TIMEOUT_SECONDS)
-            response.raise_for_status()
-            
-            result = response.json()
-            content = result.get("response", "{}")
+        async with OLLAMA_SEMAPHORE:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(OLLAMA_URL, json=payload, timeout=TIMEOUT_SECONDS)
+                response.raise_for_status()
+
+                result = response.json()
+                content = result.get("response", "{}")
             
             # Clean up the markdown JSON block if the model included it despite instructions
             content = content.strip()
@@ -127,7 +129,7 @@ async def _call_ollama(prompt: str) -> dict:
             
     except httpx.TimeoutException:
         logger.error("Ollama API timed out")
-        raise HTTPException(status_code=504, detail="AI generation timed out (exceeded 30 seconds). Please try again.")
+        raise HTTPException(status_code=504, detail=f"AI generation timed out (exceeded {int(TIMEOUT_SECONDS)} seconds). Please try again.")
     except Exception as e:
         logger.error(f"Ollama API error or parse error: {e}")
         raise HTTPException(status_code=502, detail=f"AI generation failed: {str(e)}")

@@ -2,11 +2,12 @@ import json
 import logging
 import asyncio
 import httpx
+from backend.scripts.services.ollama_semaphore import OLLAMA_SEMAPHORE
 
 logger = logging.getLogger(__name__)
 
 OLLAMA_API_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "qwen2.5-coder:7b"
+MODEL_NAME = "gemma3:4b"
 
 async def generate_talent_insights(employee_data: dict) -> dict:
     """
@@ -60,21 +61,22 @@ Your response MUST perfectly match this JSON schema. For 'technical' and 'leader
 """
 
     try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                OLLAMA_API_URL,
-                json={
-                    "model": MODEL_NAME,
-                    "prompt": prompt,
-                    "stream": False,
-                    "format": "json"
-                },
-                timeout=45.0
-            )
-            response.raise_for_status()
-            result = response.json()
-            
-            raw_response = result.get("response", "")
+        async with OLLAMA_SEMAPHORE:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    OLLAMA_API_URL,
+                    json={
+                        "model": MODEL_NAME,
+                        "prompt": prompt,
+                        "stream": False,
+                        "format": "json"
+                    },
+                    timeout=240.0
+                )
+                response.raise_for_status()
+                result = response.json()
+
+                raw_response = result.get("response", "")
             
             # Clean up potential markdown formatting from Ollama
             clean_json = raw_response.strip()

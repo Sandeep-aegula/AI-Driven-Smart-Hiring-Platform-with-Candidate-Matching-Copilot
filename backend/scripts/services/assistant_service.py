@@ -3,11 +3,12 @@ import logging
 import asyncio
 import httpx
 from pathlib import Path
+from backend.scripts.services.ollama_semaphore import OLLAMA_SEMAPHORE
 
 logger = logging.getLogger(__name__)
 
 OLLAMA_API_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "qwen2.5-coder:7b"
+MODEL_NAME = "gemma3:4b"
 
 # Load prompts
 PROMPTS_DIR = Path(__file__).parent.parent.parent / "frontend" / "prompts"
@@ -58,21 +59,22 @@ async def chat(message: str, session_id: str, current_page: str, history: list[d
     final_prompt = "\n\n".join(parts)
     
     try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                OLLAMA_API_URL,
-                json={
-                    "model": MODEL_NAME,
-                    "prompt": final_prompt,
-                    "stream": False,
-                    "options": {"temperature": 0.3, "num_predict": 512}
-                },
-                timeout=30.0
-            )
-            response.raise_for_status()
-            result = response.json()
-            return result.get("response", "").strip()
-            
+        async with OLLAMA_SEMAPHORE:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    OLLAMA_API_URL,
+                    json={
+                        "model": MODEL_NAME,
+                        "prompt": final_prompt,
+                        "stream": False,
+                        "options": {"temperature": 0.3, "num_predict": 512}
+                    },
+                    timeout=240.0
+                )
+                response.raise_for_status()
+                result = response.json()
+                return result.get("response", "").strip()
+
     except httpx.ConnectError as e:
         logger.error(f"Ollama connection error: {e}")
         from fastapi import HTTPException
@@ -80,7 +82,7 @@ async def chat(message: str, session_id: str, current_page: str, history: list[d
     except httpx.TimeoutException as e:
         logger.error(f"Ollama timeout: {e}")
         from fastapi import HTTPException
-        raise HTTPException(status_code=504, detail=f"Timeout after 30 seconds waiting for Ollama: {str(e)}")
+        raise HTTPException(status_code=504, detail=f"Timeout waiting for Ollama to respond: {str(e)}")
     except httpx.HTTPStatusError as e:
         logger.error(f"Ollama HTTP error: {e}")
         from fastapi import HTTPException

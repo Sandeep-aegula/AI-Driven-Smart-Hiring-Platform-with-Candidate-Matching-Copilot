@@ -2,6 +2,7 @@ import json
 import logging
 from backend.database.data_store import data_store
 from backend.scripts.services.ollama_service import ollama_service
+from backend.scripts.services.ollama_semaphore import OLLAMA_SEMAPHORE
 
 logger = logging.getLogger(__name__)
 
@@ -38,18 +39,19 @@ async def detect_intent(user_message: str) -> list[str]:
         # We use ollama_service's client to do a quick generation
         # Overriding temperature to 0.0 for deterministic classification
         payload = {
-            "model": "qwen2.5-coder:7b",
+            "model": "gemma3:4b",
             "prompt": prompt,
             "stream": False,
             "format": "json",
             "options": {"temperature": 0.0, "num_predict": 50},
         }
         
-        resp = await ollama_service.client.post(
-            "http://localhost:11434/api/generate",
-            json=payload,
-            timeout=10.0,
-        )
+        async with OLLAMA_SEMAPHORE:
+            resp = await ollama_service.client.post(
+                "http://localhost:11434/api/generate",
+                json=payload,
+                timeout=10.0,
+            )
         if resp.status_code == 200:
             data = resp.json()
             response_text = data.get("response", "[]").strip()

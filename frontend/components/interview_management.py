@@ -3,7 +3,7 @@ import streamlit as st
 import pandas as pd
 
 from frontend.components import api_client
-from frontend.services.cache import get_candidates_cached, get_jobs_cached
+from frontend.services.cache import get_candidates_cached, get_jobs_cached, get_candidate_cached
 
 def _init_state():
     if "interview_view" not in st.session_state:
@@ -102,24 +102,75 @@ def _render_schedule_view():
     if not cands or not jobs:
         st.warning("Please ensure there are Candidates and Jobs in the system before scheduling.")
         return
-        
-    c_data_map = {c.get("name", "Unknown"): c for c in cands if isinstance(c, dict)}
-    j_map = {j["title"]: j["id"] for j in jobs}
-    
+
+    # Keyed by name alone, candidates sharing a name (this data has several)
+    # would silently collapse to whichever is last — the dropdown would show
+    # one person but resolve to a different one underneath. Select by list
+    # index (always unique) instead.
+    valid_cands = [c for c in cands if isinstance(c, dict)]
+
     # Pre-fill logic
     prefill_cid = st.session_state.get("schedule_candidate_id")
     default_c_idx = 0
     if prefill_cid:
-        for i, c in enumerate(cands):
-            if isinstance(c, dict) and c.get("id") == prefill_cid:
+        for i, c in enumerate(valid_cands):
+            if c.get("id") == prefill_cid:
                 default_c_idx = i
                 break
-                
+
     with st.container(border=True):
         col1, col2 = st.columns(2)
         with col1:
-            sel_cand_name = st.selectbox("Candidate *", list(c_data_map.keys()), index=default_c_idx)
-            sel_job_title = st.selectbox("Job *", list(j_map.keys()))
+            sel_cand_idx = st.selectbox(
+                "Candidate *",
+                options=list(range(len(valid_cands))),
+                index=default_c_idx,
+                format_func=lambda i: valid_cands[i].get("name", "Unknown"),
+            )
+            selected_cand = valid_cands[sel_cand_idx]
+            candidate_id = selected_cand.get("id")
+
+            # Only offer jobs this candidate actually applied to — picking
+            # from every job in the system was how "no application found"
+            # happened in the first place. Pulled from the candidate detail
+            # endpoint, which (unlike the list view) returns every
+            # application, not just one.
+            cand_detail = get_candidate_cached(candidate_id) or {}
+            applications = cand_detail.get("applications", []) or []
+
+            if not applications:
+                st.warning(f"{selected_cand.get('name', 'This candidate')} hasn't applied to any job yet — nothing to schedule an interview for.")
+                link_col1, link_col2 = st.columns([3, 1])
+                with link_col1:
+                    link_job_idx = st.selectbox(
+                        "Link this candidate to a job",
+                        options=list(range(len(jobs))),
+                        format_func=lambda i: f"{jobs[i]['title']} ({jobs[i].get('department') or 'N/A'})",
+                        key="schedule_link_job_select",
+                    )
+                with link_col2:
+                    st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+                    if st.button("Link", key="schedule_link_job_btn", width="stretch"):
+                        link_job_id = jobs[link_job_idx]["id"]
+                        result = api_client.apply_candidate_to_job(candidate_id, link_job_id)
+                        if result and not result.get("error"):
+                            get_candidate_cached.clear()
+                            st.toast("Candidate linked to job — pick their job below now.", icon="✅")
+                            st.rerun()
+                        else:
+                            reason = result.get("error") if result else "Unknown error"
+                            st.error(f"Failed to link candidate to job: {reason}")
+                selected_app = None
+                selected_job_id = None
+            else:
+                sel_app_idx = st.selectbox(
+                    "Job *",
+                    options=list(range(len(applications))),
+                    format_func=lambda i: f"{applications[i]['job_title']} ({applications[i].get('job_department') or 'N/A'})",
+                )
+                selected_app = applications[sel_app_idx]
+                selected_job_id = selected_app["job_id"]
+
             iv_round = st.selectbox("Round *", ["HR Screen", "Technical", "Coding", "Behavioral", "System Design", "Managerial", "AI Interview"])
             iv_type = st.selectbox("Type", ["Online", "Offline"])
             platform = st.selectbox("Meeting Platform", ["Google Meet", "Zoom", "Microsoft Teams", "In-person"])
@@ -134,27 +185,12 @@ def _render_schedule_view():
         recruiter = st.text_input("Interviewer Name(s) (comma separated)")
         instructions = st.text_area("Instructions for Candidate")
         
-        if st.button("Schedule Interview", type="primary"):
-            selected_cand = c_data_map.get(sel_cand_name, {})
-            candidate_id = selected_cand.get("id")
-            selected_job_id = j_map.get(sel_job_title)
-            # Resolve the correct application_id for the selected candidate + job.
-            # get_candidates_cached() without job_id returns each candidate's first
-            # application; if that does not match the selected job we do a targeted
-            # lookup with job_id so the backend receives the right application_id.
-            application_id = None
-            if selected_cand.get("job_id") == selected_job_id:
-                application_id = selected_cand.get("application_id")
-            else:
-                for c in get_candidates_cached(job_id=selected_job_id):
-                    if isinstance(c, dict) and c.get("id") == candidate_id:
-                        application_id = c.get("application_id")
-                        break
-            if not application_id:
-                st.error("No application was found for the selected candidate and job. Please select a candidate from an existing application.")
-                return
+        if st.button("Schedule Interview", type="primary", disabled=selected_app is None):
+            # application_id/job_id came straight from this candidate's own
+            # applications list above, so there's nothing left to resolve or
+            # mismatch here.
             payload = {
-                "application_id": application_id,
+                "application_id": selected_app["id"],
                 "candidate_id": candidate_id,
                 "job_id": selected_job_id,
                 "date": date.isoformat(),

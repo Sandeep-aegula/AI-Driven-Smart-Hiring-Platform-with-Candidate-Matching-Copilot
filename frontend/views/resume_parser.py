@@ -188,7 +188,7 @@ with col_top_left:
             if st.button("Parse Resumes with Ollama AI", type="primary", width="stretch"):
                 success_count = 0
                 for idx, file in enumerate(uploaded_files):
-                    status_text.markdown(f"AI parsing: *{file.name}* (Ollama qwen2.5-coder)...")
+                    status_text.markdown(f"AI parsing: *{file.name}* (Ollama)...")
 
                     # Read bytes from the Streamlit UploadedFile
                     file_bytes = file.read()

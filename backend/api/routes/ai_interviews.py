@@ -40,7 +40,6 @@ from backend.scripts.services.ai_interview_stt_service import transcribe_answer
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-
 class AnswerTextRequest(BaseModel):
     transcript: str
 
@@ -108,30 +107,36 @@ async def get_interview_context(interview_id: int):
 
 @router.post("/{interview_id}/session")
 async def start_or_resume_session(interview_id: int, fresh: bool = False):
-    """Create or resume an AI interview session (generating the first
-    question if none exists yet).
+    """Create a new AI interview session (generating the first question),
+    or return an already-completed one as-is.
 
-    Two distinct callers share this endpoint with different intent:
-      - The candidate explicitly starting an interview (Instructions screen
-        -> "Start Interview") passes fresh=True: any existing *in-progress*
-        session is discarded and replaced with a brand new one, so every
-        deliberate "start" begins fresh rather than silently resuming
-        half-finished progress from a previous abandoned attempt.
-      - The live interview screen recovering from a lost browser session
-        (e.g. an accidental page refresh mid-interview) calls this with the
-        default fresh=False: it must resume the existing in-progress
-        session unchanged, not wipe the candidate's progress just because
-        the tab reloaded.
+    An interview is never resumed once left mid-way -- for ANY reason
+    (browser refresh, tab closed, candidate navigated away, whatever): the
+    moment this endpoint is hit again and finds an existing in_progress
+    session, that session is immediately finalized as FAIL (mirroring
+    exactly how a normally-completed interview is finalized), and a fresh
+    session is only started after that. There is no grace period and no
+    "pick back up where you left off" -- leaving mid-interview always means
+    a FAIL, whether the candidate is retrying (fresh=True, from the
+    Instructions screen's "Start Interview") or the live interview screen
+    is recovering from a lost browser session (fresh=False).
 
-    A completed session is always returned as-is either way (nothing to
-    restart -- and the "Start AI Interview" button that leads here is
-    already hidden once the interview record shows PASS/FAIL, so this is
-    mostly a defensive guard)."""
+    A session that was ALREADY completed before this call (a normal
+    PASS/FAIL finish, or a prior abandonment) is always returned as-is --
+    nothing ever restarts an already-decided interview through this
+    endpoint. The "Start AI Interview" button that leads here is already
+    hidden once the interview record shows PASS/FAIL, so this is mostly a
+    defensive guard. The one case that DOES get a new session is a
+    deliberate fresh=True retry immediately after a just-now-detected
+    abandonment -- that's a genuine new attempt, not a continuation."""
     existing = await repo.get_active_session_for_interview(interview_id)
     if existing:
-        if existing["status"] == "completed" or not fresh:
+        was_in_progress = existing["status"] == "in_progress"
+        if was_in_progress:
+            existing = await repo.mark_session_abandoned(existing["id"])
+            await data_store.update_interview(interview_id, {"status": "FAIL"})
+        if not fresh or not was_in_progress:
             return existing
-        await repo.delete_session(existing["id"])
 
     ctx = await _load_context(interview_id)
     try:

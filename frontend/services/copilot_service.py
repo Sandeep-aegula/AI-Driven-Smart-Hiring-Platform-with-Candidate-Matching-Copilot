@@ -15,7 +15,7 @@ ROOT = os.path.normpath(
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-BACKEND_URL = os.getenv("HIREPILOT_BACKEND_URL", "http://localhost:8000")
+BACKEND_URL = os.getenv("HIREPILOT_BACKEND_URL", "http://localhost:8010")
 CHAT_ENDPOINT = f"{BACKEND_URL}/copilot/chat"
 HISTORY_ENDPOINT = f"{BACKEND_URL}/copilot/session"
 SUGGESTIONS_ENDPOINT = f"{BACKEND_URL}/copilot/suggestions"
@@ -120,7 +120,7 @@ def send_message(message: str) -> str:
         resp = client.post(
             CHAT_ENDPOINT,
             json=payload,
-            timeout=120.0,
+            timeout=250.0,
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -131,12 +131,12 @@ def send_message(message: str) -> str:
             return "The AI service encountered an error. Please try again."
         return f"Unexpected response from server (status {resp.status_code})."
     except httpx.ConnectError:
-        return "Ollama server is not running. Please start Ollama and try again."
+        return "Can't reach the backend server. Please make sure it's running and try again."
     except httpx.TimeoutException:
         return "The request timed out. The model may be loading — please try again."
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
-            return "Model qwen2.5-coder:7b not found. Please pull the model first."
+            return "The AI model was not found. Please pull it in Ollama first."
         return f"Server error: {exc.response.status_code}"
     except Exception as exc:
         st.error(f"Unexpected error: {exc}")

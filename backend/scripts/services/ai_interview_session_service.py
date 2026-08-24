@@ -22,6 +22,8 @@ from difflib import SequenceMatcher
 import httpx
 
 from backend.core.config import settings
+from backend.scripts.services.ai_interview_question_bank import next_scripted_question
+from backend.scripts.services.ollama_semaphore import OLLAMA_SEMAPHORE
 
 logger = logging.getLogger(__name__)
 
@@ -47,10 +49,11 @@ async def _ollama_generate(prompt: str, system: str, retries: int = 1) -> str:
     last_error: Exception | None = None
     for attempt in range(retries + 1):
         try:
-            async with httpx.AsyncClient() as client:
-                response = await client.post(OLLAMA_GENERATE_URL, json=payload, timeout=TIMEOUT_SECONDS)
-                response.raise_for_status()
-                return response.json().get("response", "")
+            async with OLLAMA_SEMAPHORE:
+                async with httpx.AsyncClient() as client:
+                    response = await client.post(OLLAMA_GENERATE_URL, json=payload, timeout=TIMEOUT_SECONDS)
+                    response.raise_for_status()
+                    return response.json().get("response", "")
         except Exception as exc:
             last_error = exc
             logger.warning("AI Interview: Ollama call failed (attempt %s/%s): %s", attempt + 1, retries + 1, exc)
@@ -194,6 +197,15 @@ async def evaluate_and_generate_next(
     already_asked = "\n".join(f"- {q}" for q in asked_questions if q) or "(none yet)"
     difficulty_guidance = _difficulty_guidance(_running_average(qa_history))
 
+    # Roles with a pinned question set still get their answer evaluated
+    # normally -- only the choice of the next question is fixed. Evaluation
+    # failing here must not cost the candidate their next question, so a
+    # failed evaluation falls back to zero scores rather than raising.
+    scripted_next = next_scripted_question(job, asked_questions)
+    if scripted_next:
+        evaluation = await evaluate_answer(job, candidate, resume, question, answer_transcript)
+        return {"evaluation": evaluation, "next_question": scripted_next}
+
     def _build_prompt(extra_note: str = "") -> str:
         return f"""You are conducting a short, spoken screening interview for this role.
 
@@ -231,7 +243,14 @@ Respond ONLY with strict JSON:
     # with an explicit callout naming the rejected question.
     for attempt in range(4):
         try:
-            raw = await _ollama_generate(_build_prompt(extra_note), system="You are a concise technical interviewer and a strict but fair evaluator. Output valid JSON only.")
+            # retries=0: this outer loop already retries up to 4 times on its
+            # own (for duplicate questions) and once more (below) on any
+            # failure -- stacking _ollama_generate's own internal retry on
+            # top would double worst-case latency for no real benefit, and
+            # this call sits behind OLLAMA_SEMAPHORE now, where a queued-up
+            # request already eats into the timeout budget before it even
+            # starts generating.
+            raw = await _ollama_generate(_build_prompt(extra_note), system="You are a concise technical interviewer and a strict but fair evaluator. Output valid JSON only.", retries=0)
             data = _parse_json(raw)
             evaluation = data.get("evaluation") or {}
             next_question = (data.get("next_question") or "").strip()
@@ -273,6 +292,10 @@ async def generate_question(job: dict, candidate: dict, resume: dict | None, qa_
         )
 
     already_asked = "\n".join(f"- {qa.get('question', '')}" for qa in qa_history) or "(none yet)"
+
+    scripted_next = next_scripted_question(job, [qa.get("question", "") for qa in qa_history])
+    if scripted_next:
+        return scripted_next
 
     prompt = f"""You are conducting a short, spoken screening interview for this role.
 

@@ -4,11 +4,13 @@ from typing import AsyncGenerator, Optional
 
 import httpx
 
+from backend.scripts.services.ollama_semaphore import OLLAMA_SEMAPHORE
+
 logger = logging.getLogger(__name__)
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
 OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
-MODEL_NAME = "qwen2.5-coder:7b"
+MODEL_NAME = "gemma3:4b"
 SYSTEM_PROMPT = """You are HirePilot AI.
 
 You are the official AI assistant for the AI Recruitment and Talent Management Copilot application.
@@ -323,11 +325,12 @@ class OllamaService:
         try:
             if stream:
                 return await self._generate_stream(prompt, payload)
-            resp = await self.client.post(
-                OLLAMA_URL,
-                json=payload,
-                timeout=120.0,
-            )
+            async with OLLAMA_SEMAPHORE:
+                resp = await self.client.post(
+                    OLLAMA_URL,
+                    json=payload,
+                    timeout=240.0,
+                )
         except httpx.ConnectError:
             raise OllamaServiceError("Ollama server is not running.")
         except httpx.TimeoutException:
@@ -351,24 +354,25 @@ class OllamaService:
         payload["stream"] = True
         full_text = ""
         try:
-            async with self.client.stream(
-                "POST", OLLAMA_URL, json=payload, timeout=120.0
-            ) as resp:
-                if resp.status_code == 404:
-                    raise OllamaServiceError(f"Model {MODEL_NAME} not found.")
-                if resp.status_code != 200:
-                    raise OllamaServiceError(
-                        f"Ollama returned status {resp.status_code}."
-                    )
-                async for line in resp.aiter_lines():
-                    if not line:
-                        continue
-                    try:
-                        chunk = json.loads(line)
-                        token = chunk.get("response", "")
-                        full_text += token
-                    except json.JSONDecodeError:
-                        continue
+            async with OLLAMA_SEMAPHORE:
+                async with self.client.stream(
+                    "POST", OLLAMA_URL, json=payload, timeout=240.0
+                ) as resp:
+                    if resp.status_code == 404:
+                        raise OllamaServiceError(f"Model {MODEL_NAME} not found.")
+                    if resp.status_code != 200:
+                        raise OllamaServiceError(
+                            f"Ollama returned status {resp.status_code}."
+                        )
+                    async for line in resp.aiter_lines():
+                        if not line:
+                            continue
+                        try:
+                            chunk = json.loads(line)
+                            token = chunk.get("response", "")
+                            full_text += token
+                        except json.JSONDecodeError:
+                            continue
         except httpx.ConnectError:
             raise OllamaServiceError("Ollama server is not running.")
         except httpx.TimeoutException:
@@ -418,11 +422,12 @@ class OllamaService:
         try:
             if stream:
                 return await self._generate_stream(final_prompt, payload)
-            resp = await self.client.post(
-                OLLAMA_URL,
-                json=payload,
-                timeout=120.0,
-            )
+            async with OLLAMA_SEMAPHORE:
+                resp = await self.client.post(
+                    OLLAMA_URL,
+                    json=payload,
+                    timeout=240.0,
+                )
         except httpx.ConnectError:
             raise OllamaServiceError("Ollama server is not running.")
         except httpx.TimeoutException:

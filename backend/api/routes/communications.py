@@ -5,7 +5,7 @@ import logging
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from fastapi.responses import JSONResponse
 from sqlalchemy import select, func
 from sqlalchemy.orm import selectinload
@@ -24,7 +24,9 @@ from backend.schemas.entities import (
     CommunicationSendRequest,
     EmailRecord,
 )
+from backend.api.hr_identity import HRIdentity, get_hr_identity
 from backend.scripts.services.ai_email_service import draft_communication_email
+from backend.scripts.services.email_identity import ensure_signature, signature_lines
 from backend.scripts.services.emailer import send_custom_email
 
 logger = logging.getLogger(__name__)
@@ -70,6 +72,8 @@ def _build_interview_invitation_draft(
     candidate: Candidate,
     job: Job | None,
     interview: Interview,
+    hr_email: str = "",
+    hr_name: str = "",
 ) -> tuple[str, str]:
     if not job:
         raise ValueError("Linked job not found for interview communication.")
@@ -81,7 +85,7 @@ def _build_interview_invitation_draft(
         raise ValueError("Interviewer name is required.")
 
     job_title = job.title
-    company_name = settings.app_name
+    company_name = settings.company_name
     candidate_name = candidate.name
     round_name = interview.round or communication.recruitment_round or "Interview"
     round_number = interview.round_number or 1
@@ -101,7 +105,8 @@ def _build_interview_invitation_draft(
     body_lines = [
         f"Dear {candidate_name},",
         "",
-        f"Thank you for progressing to the next stage of the recruitment process for the {job_title} position.",
+        f"Thank you for progressing to the next stage of the recruitment process for the "
+        f"{job_title} position at {company_name}.",
         "",
         "We are pleased to invite you to attend the following interview:",
         "",
@@ -156,13 +161,9 @@ def _build_interview_invitation_draft(
             "",
             "We look forward to speaking with you.",
             "",
-            "Best regards,",
-            company_name,
         ]
     )
-
-    if settings.smtp_from_email:
-        body_lines.append(settings.smtp_from_email)
+    body_lines.extend(signature_lines(hr_email, hr_name))
 
     return subject, "\n".join(body_lines)
 
@@ -448,7 +449,10 @@ async def get_communications_history(
 
 
 @router.post("/generate")
-async def generate_communication_email(payload: CommunicationDraftRequest):
+async def generate_communication_email(
+    payload: CommunicationDraftRequest,
+    identity: HRIdentity = Depends(get_hr_identity),
+):
     candidate = await data_store.get_candidate(payload.candidate_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
@@ -473,6 +477,7 @@ async def generate_communication_email(payload: CommunicationDraftRequest):
             job_context = await data_store.get_job(apps[0].get("job_id")) or {}
 
     try:
+        identity = identity.merged_with(payload.hr_email, payload.hr_name)
         draft = await draft_communication_email(
             candidate,
             job_context,
@@ -480,6 +485,8 @@ async def generate_communication_email(payload: CommunicationDraftRequest):
             payload.email_type,
             payload.sender_name,
             payload.reply_to_email,
+            hr_email=identity.email,
+            hr_name=identity.name,
         )
         if isinstance(draft, dict):
             return draft
@@ -575,7 +582,12 @@ async def _load_communication_bundle(session, communication_id: int) -> tuple[Co
 #     except ValueError as exc:
 #         raise HTTPException(status_code=400, detail=str(exc))
 @router.post("/{communication_id}/generate-draft", response_model=CommunicationDraftResponse)
-async def generate_interview_draft(communication_id: int, payload: CommunicationDraftGenerateRequest):
+async def generate_interview_draft(
+    communication_id: int,
+    payload: CommunicationDraftGenerateRequest,
+    identity: HRIdentity = Depends(get_hr_identity),
+):
+    identity = identity.merged_with(payload.hr_email, payload.hr_name)
     try:
         async with get_db_session() as session:
             communication, candidate, job, interview = await _load_communication_bundle(session, communication_id)
@@ -589,7 +601,9 @@ async def generate_interview_draft(communication_id: int, payload: Communication
 
             if interview:
                 # existing interview-invite logic
-                subject, body = _build_interview_invitation_draft(communication, candidate, job, interview)
+                subject, body = _build_interview_invitation_draft(
+                    communication, candidate, job, interview, identity.email, identity.name
+                )
             else:
                 # NEW: no interview yet → generic communication draft (e.g. Shortlisted notice)
                 candidate_dict = {"name": candidate.name, "current_title": "", "match_score": 0}
@@ -597,6 +611,8 @@ async def generate_interview_draft(communication_id: int, payload: Communication
                 draft = await draft_communication_email(
                     candidate_dict, job_dict, None,
                     email_type=communication.recruitment_round or "Shortlisted",
+                    hr_email=identity.email,
+                    hr_name=identity.name,
                 )
                 subject, body = draft["subject"], draft["body"]
 
@@ -613,7 +629,11 @@ async def generate_interview_draft(communication_id: int, payload: Communication
         raise HTTPException(status_code=400, detail=str(exc))
 
 @router.post("/generate-drafts")
-async def generate_bulk_interview_drafts(payload: CommunicationBulkDraftRequest) -> dict:
+async def generate_bulk_interview_drafts(
+    payload: CommunicationBulkDraftRequest,
+    identity: HRIdentity = Depends(get_hr_identity),
+) -> dict:
+    identity = identity.merged_with(payload.hr_email, payload.hr_name)
     results: list[dict[str, Any]] = []
     success_count = 0
     failure_count = 0
@@ -637,7 +657,9 @@ async def generate_bulk_interview_drafts(payload: CommunicationBulkDraftRequest)
                     success_count += 1
                     continue
 
-                subject, body = _build_interview_invitation_draft(communication, candidate, job, interview)
+                subject, body = _build_interview_invitation_draft(
+                    communication, candidate, job, interview, identity.email, identity.name
+                )
                 communication.subject = subject
                 communication.message = body
                 communication.status = "draft"
@@ -772,7 +794,10 @@ async def cancel_interview_communication(communication_id: int):
 #         "recipient_email": recipient_email,
 #     }
 @router.post("/{communication_id}/send")
-async def send_interview_draft(communication_id: int) -> dict:
+async def send_interview_draft(
+    communication_id: int,
+    identity: HRIdentity = Depends(get_hr_identity),
+) -> dict:
     async with get_db_session() as session:
         communication, candidate, job, interview = await _load_communication_bundle(session, communication_id)
         if not communication:
@@ -788,9 +813,11 @@ async def send_interview_draft(communication_id: int) -> dict:
             send_result = _safe_send_result(
                 send_custom_email(
                     subject=communication.subject,
-                    body=communication.message,
+                    body=ensure_signature(communication.message, identity.email, identity.name),
                     recipient=recipient_email,
-                    sender=settings.smtp_from_email,
+                    sender=identity.email,
+                    sender_name=identity.name,
+                    reply_to=identity.email,
                 )
             )
 
@@ -826,7 +853,10 @@ async def send_interview_draft(communication_id: int) -> dict:
     }
 
 @router.post("/send")
-async def send_communication_email(payload: CommunicationSendRequest) -> EmailRecord:
+async def send_communication_email(
+    payload: CommunicationSendRequest,
+    identity: HRIdentity = Depends(get_hr_identity),
+) -> EmailRecord:
     candidate = await data_store.get_candidate(payload.candidate_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
@@ -848,12 +878,10 @@ async def send_communication_email(payload: CommunicationSendRequest) -> EmailRe
             job = await data_store.get_job(job_id)
             job_title = job.get("title", "") if job else ""
 
+    identity = identity.merged_with(payload.hr_email or payload.reply_to_email, payload.hr_name)
     recipient_email = candidate.get("email", "").strip()
-    sender_name = payload.sender_name or "Recruitment Team"
-    body = payload.body
-    if payload.reply_to_email:
-        body += f"\n\nReply-To: {payload.reply_to_email}"
-    body += f"\n\nBest regards,\n{sender_name}"
+    sender_name = identity.name
+    body = ensure_signature(payload.body, identity.email, identity.name)
 
     send_result = _safe_send_result({"success": False, "status_code": 500, "error_message": "Email service failed to send the message."})
     if recipient_email:
@@ -862,7 +890,9 @@ async def send_communication_email(payload: CommunicationSendRequest) -> EmailRe
                 subject=payload.subject,
                 body=body,
                 recipient=recipient_email,
-                sender=settings.smtp_from_email,
+                sender=identity.email,
+                sender_name=identity.name,
+                reply_to=identity.email,
             )
         )
 
@@ -878,8 +908,8 @@ async def send_communication_email(payload: CommunicationSendRequest) -> EmailRe
         job_id=job_id,
         job_title=job_title,
         round_name=interview_context.get("round") or "" if interview_context else "",
-        sender_name=payload.sender_name,
-        reply_to_email=payload.reply_to_email,
+        sender_name=sender_name,
+        reply_to_email=identity.email,
         draft_saved=False,
     )
     
@@ -935,7 +965,10 @@ async def send_communication_email_multipart(
     interview_id: int | None = Form(None),
     sender_name: str = Form(""),
     reply_to_email: str = Form(""),
-    file: UploadFile | None = File(None)
+    hr_email: str = Form(""),
+    hr_name: str = Form(""),
+    file: UploadFile | None = File(None),
+    identity: HRIdentity = Depends(get_hr_identity),
 ) -> dict:
     candidate = await data_store.get_candidate(candidate_id)
     if not candidate:
@@ -958,12 +991,10 @@ async def send_communication_email_multipart(
             job = await data_store.get_job(job_id)
             job_title = job.get("title", "") if job else ""
 
+    identity = identity.merged_with(hr_email or reply_to_email, hr_name)
     recipient_email = candidate.get("email", "").strip()
-    sender_name = sender_name or "Recruitment Team"
-    full_body = body
-    if reply_to_email:
-        full_body += f"\n\nReply-To: {reply_to_email}"
-    full_body += f"\n\nBest regards,\n{sender_name}"
+    sender_name = identity.name
+    full_body = ensure_signature(body, identity.email, identity.name)
 
     attachment_filename = None
     attachment_bytes = None
@@ -978,7 +1009,9 @@ async def send_communication_email_multipart(
                 subject=subject,
                 body=full_body,
                 recipient=recipient_email,
-                sender=settings.smtp_from_email,
+                sender=identity.email,
+                sender_name=identity.name,
+                reply_to=identity.email,
                 attachment_filename=attachment_filename,
                 attachment_bytes=attachment_bytes,
             )
@@ -997,7 +1030,7 @@ async def send_communication_email_multipart(
         job_title=job_title,
         round_name=interview_context.get("round") or "" if interview_context else "",
         sender_name=sender_name,
-        reply_to_email=reply_to_email,
+        reply_to_email=identity.email,
         draft_saved=False,
     )
     
@@ -1044,7 +1077,10 @@ async def send_communication_email_multipart(
 
 
 @router.post("/save-draft")
-async def save_communication_draft(payload: CommunicationSendRequest) -> EmailRecord:
+async def save_communication_draft(
+    payload: CommunicationSendRequest,
+    identity: HRIdentity = Depends(get_hr_identity),
+) -> EmailRecord:
     candidate = await data_store.get_candidate(payload.candidate_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
@@ -1066,6 +1102,7 @@ async def save_communication_draft(payload: CommunicationSendRequest) -> EmailRe
             job = await data_store.get_job(job_id)
             job_title = job.get("title", "") if job else ""
 
+    identity = identity.merged_with(payload.hr_email, payload.hr_name)
     result = await data_store.add_email_history(
         payload.candidate_id,
         payload.subject,
@@ -1077,8 +1114,8 @@ async def save_communication_draft(payload: CommunicationSendRequest) -> EmailRe
         job_id=job_id,
         job_title=job_title,
         round_name=interview_context.get("round") or "" if interview_context else "",
-        sender_name=payload.sender_name,
-        reply_to_email=payload.reply_to_email,
+        sender_name=identity.name,
+        reply_to_email=identity.email,
         draft_saved=True,
     )
     clear_pending_cache()
@@ -1086,7 +1123,10 @@ async def save_communication_draft(payload: CommunicationSendRequest) -> EmailRe
 
 
 @router.post("/send-bulk")
-async def send_bulk_communications(payload: dict) -> dict:
+async def send_bulk_communications(
+    payload: dict,
+    identity: HRIdentity = Depends(get_hr_identity),
+) -> dict:
     """
     Send bulk emails to multiple pending candidates.
     Updates communication status from pending to sent.
@@ -1099,10 +1139,11 @@ async def send_bulk_communications(payload: dict) -> dict:
         "sender_name": "Recruitment Team"
     }
     """
+    identity = identity.merged_with(payload.get("hr_email", ""), payload.get("hr_name", ""))
     communication_ids = payload.get("communication_ids", [])
     subject = payload.get("subject", "")
     body = payload.get("body", "")
-    sender_name = payload.get("sender_name", "Recruitment Team")
+    sender_name = identity.name
 
     if not communication_ids:
         raise HTTPException(status_code=400, detail="No communication IDs provided")
@@ -1167,9 +1208,11 @@ async def send_bulk_communications(payload: dict) -> dict:
                     send_result = _safe_send_result(
                         send_custom_email(
                             subject=personalized_subject,
-                            body=personalized_body + f"\n\nBest regards,\n{sender_name}",
+                            body=ensure_signature(personalized_body, identity.email, identity.name),
                             recipient=recipient_email,
-                            sender=settings.smtp_from_email,
+                            sender=identity.email,
+                            sender_name=identity.name,
+                            reply_to=identity.email,
                         )
                     )
 

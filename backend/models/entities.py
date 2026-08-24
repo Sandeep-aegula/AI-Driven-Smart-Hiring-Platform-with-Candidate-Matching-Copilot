@@ -142,6 +142,12 @@ class Candidate(Base):
     notes: Mapped[list[dict]] = mapped_column(JSON, default=list)
     avatar_url: Mapped[str] = mapped_column(String(255), default="")
     summary: Mapped[str] = mapped_column(Text, default="")
+    # AI outputs cached here once generated so viewing a candidate's Ranking
+    # or Skill Gap tab again -- including after navigating away and back --
+    # shows the same result instantly instead of paying for (and waiting
+    # on) a fresh, slow AI call every single time the tab renders.
+    ranking_explanation: Mapped[str] = mapped_column(Text, default="")
+    skill_gap_analysis: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 

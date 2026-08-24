@@ -42,7 +42,7 @@ load_ai_copilot_css()
 
 if "messages" not in st.session_state:
     st.session_state.messages = [
-        {"role": "assistant", "content": "Hello! I am HirePilot's AI Copilot, running locally on `qwen2.5-coder:7b`. Tap **+** for quick actions or ask me any recruitment question."}
+        {"role": "assistant", "content": "Hello! I am HirePilot's AI Copilot, running locally via Ollama. Tap **+** for quick actions or ask me any recruitment question."}
     ]
 
 if "pending_user_message" not in st.session_state:

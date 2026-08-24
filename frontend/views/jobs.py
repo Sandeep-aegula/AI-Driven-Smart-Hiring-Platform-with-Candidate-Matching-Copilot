@@ -180,7 +180,7 @@ if st.session_state.job_action in ("create", "edit"):
         elif not reqs:
             st.error("⚠️ Add at least one required skill before generating.")
         else:
-            with st.spinner("AI is generating the job description… This may take up to 20 seconds…"):
+            with st.spinner("AI is generating the job description… This may take a moment…"):
                 payload = _build_job_payload(job_data.get("status", "Active"))
                 payload["description"] = ""
                 payload["responsibilities"] = []

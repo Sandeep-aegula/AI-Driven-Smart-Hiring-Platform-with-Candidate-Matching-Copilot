@@ -194,7 +194,7 @@ def _render_single_upload(job_id: int):
                 
                 if not st.session_state.single_candidate_id:
                     if st.button("🪄 Upload & Analyze", type="primary", width="stretch", key="analyze_file_btn"):
-                        with st.spinner("AI is analyzing the resume and computing a match score... (up to 30s)"):
+                        with st.spinner("AI is analyzing the resume and computing a match score... This may take a moment..."):
                             res = api_client.upload_single_resume(uploaded_file.getvalue(), uploaded_file.name, job_id)
                             if res and "candidate_id" in res:
                                 st.session_state.single_candidate_id = res["candidate_id"]
@@ -221,7 +221,7 @@ def _render_single_upload(job_id: int):
             has_text = bool(pasted_text.strip())
             
             if st.button("🪄 Parse & Analyze Text", type="primary", width="stretch", disabled=not has_text, key="analyze_text_btn"):
-                with st.spinner("AI is parsing the resume text and computing a match score... (up to 30s)"):
+                with st.spinner("AI is parsing the resume text and computing a match score... This may take a moment..."):
                     res = api_client.parse_resume_text(pasted_text, "pasted_resume.txt")
                     if res and "candidate_id" in res:
                         st.session_state.single_candidate_id = res["candidate_id"]
@@ -267,16 +267,16 @@ def _render_bulk_upload(job_id: int):
     if st.session_state.batch_id:
         batch_id = st.session_state.batch_id
         st.markdown("##### Processing Status")
-        
+
         status = api_client.poll_batch_status(batch_id)
         if status:
             total = status["total_files"]
             processed = status["processed_files"]
             prog = processed / total if total > 0 else 0
-            
+
             st.progress(prog, text=f"Processed {processed} of {total} resumes...")
             st.write(f"✅ Successful: {status['successful']} | ❌ Failed: {status['failed']}")
-            
+
             if status["is_complete"]:
                 st.success("Bulk upload complete! Check the 'Parsed Candidates' tab.")
                 if st.button("Clear & Upload More"):
@@ -284,7 +284,25 @@ def _render_bulk_upload(job_id: int):
                     invalidate_candidates()
                     st.rerun()
             else:
+                st.caption(
+                    "This keeps processing on the server even if you switch tabs — "
+                    "feel free to go do something else and come back to check on it."
+                )
+                if st.button("🔄 Refresh Status"):
+                    st.rerun()
                 time.sleep(2)
+                st.rerun()
+        else:
+            # The batch is gone (e.g. the backend restarted) or unreachable —
+            # don't leave the user stuck staring at a header forever.
+            st.error(
+                "Lost track of this upload's progress (the server may have restarted). "
+                "Any resumes that finished processing before this happened are still saved — "
+                "check the 'Parsed Candidates' tab. You'll need to re-upload the rest."
+            )
+            if st.button("Clear & Try Again"):
+                st.session_state.batch_id = None
+                invalidate_candidates()
                 st.rerun()
 
 

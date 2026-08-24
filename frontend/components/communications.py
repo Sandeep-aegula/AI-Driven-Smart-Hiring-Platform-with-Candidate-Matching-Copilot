@@ -53,7 +53,7 @@ def _display_send_result(result: dict | None) -> bool:
     return False
 
 
-def send_bulk_communications(communication_ids: list, subject: str, body: str, sender_name: str = "Recruitment Team"):
+def send_bulk_communications(communication_ids: list, subject: str, body: str, sender_name: str = ""):
     """Send bulk emails to selected candidates via the shared API client."""
     try:
         return api_client.send_bulk_communications(
@@ -140,7 +140,7 @@ def _render_pending_queue():
                     if st.button("Generate Draft", key=f"gen_{comm_id}", width="stretch"):
                         with st.spinner("Generating draft..."):
                             draft = api_client.generate_interview_draft(comm_id, regenerate=False)
-                        if draft:
+                        if draft and not draft.get("error"):
                             st.success("Interview invitation draft generated successfully.")
                             st.session_state[f"comm_preview_{comm_id}"] = True
                             st.session_state[f"comm_edit_{comm_id}"] = False
@@ -148,7 +148,8 @@ def _render_pending_queue():
                             api_client.clear_interviews_cache()
                             st.rerun()
                         else:
-                            st.error("Failed to generate draft.")
+                            reason = draft.get("error") if draft else "Unknown error"
+                            st.error(f"Failed to generate draft: {reason}")
 
                 with action_cols[1]:
                     if st.button("Preview", key=f"prev_{comm_id}", width="stretch"):
@@ -185,7 +186,7 @@ def _render_pending_queue():
                     with regen_confirm:
                         if st.button("Yes, regenerate", key=f"regen_yes_{comm_id}", type="primary", width="stretch"):
                             draft = api_client.generate_interview_draft(comm_id, regenerate=True)
-                            if draft:
+                            if draft and not draft.get("error"):
                                 st.success("Interview invitation draft generated successfully.")
                                 st.session_state[f"comm_preview_{comm_id}"] = True
                                 st.session_state[f"comm_regen_{comm_id}"] = False
@@ -193,7 +194,8 @@ def _render_pending_queue():
                                 api_client.clear_interviews_cache()
                                 st.rerun()
                             else:
-                                st.error("Failed to regenerate draft.")
+                                reason = draft.get("error") if draft else "Unknown error"
+                                st.error(f"Failed to regenerate draft: {reason}")
                     with regen_cancel:
                         if st.button("Cancel", key=f"regen_no_{comm_id}", width="stretch"):
                             st.session_state[f"comm_regen_{comm_id}"] = False
@@ -261,7 +263,7 @@ def _render_history():
     if status == "Failed":
         if st.button("Retry Failed", type="primary", width="stretch"):
             retry_ids = [item.get("id") for item in items]
-            retry_result = api_client.send_bulk_communications(retry_ids, "", "", "Recruitment Team")
+            retry_result = api_client.send_bulk_communications(retry_ids, "", "")
             if retry_result:
                 _display_send_result(retry_result)
                 st.rerun()
@@ -313,15 +315,22 @@ def _render_compose():
 
     email_type = st.selectbox("Email Type", EMAIL_TYPE_OPTIONS, index=EMAIL_TYPE_OPTIONS.index(email_type) if email_type in EMAIL_TYPE_OPTIONS else 0)
 
+    identity = api_client.hr_identity()
+    sender_email = identity.get("hr_email") or ""
+    sender_name = identity.get("hr_name") or "HR Recruitment Team"
+    if sender_email:
+        st.caption(f"Sending as {sender_name} <{sender_email}> — candidates reply to this address.")
+    else:
+        st.warning("No signed-in HR email found. Sign in again so the email is sent from your account.")
+
     if st.button("Generate Draft"):
         if not candidate_id or not job_id:
             st.error("Candidate and Job are required to generate a draft.")
         else:
-            # Auto-populate decision from candidate status, sender name, and reply-to email
+            # Decision comes from the candidate record; the sender is the signed-in HR user.
             candidate = candidate_map.get(candidate_id, {})
             decision = candidate.get("status", "Application Received")
-            sender_name = "HR Recruitment Team"
-            reply_to = "hr@company.com"  # Default, could be from env
+            reply_to = sender_email
             
             payload = {
                 "candidate_id": candidate_id,
@@ -330,12 +339,11 @@ def _render_compose():
                 "interview_id": interview_id,
                 "sender_name": sender_name,
                 "reply_to_email": reply_to,
+                **identity,
             }
             draft = api_client.generate_communication_email(payload)
-            if draft:
+            if draft and not draft.get("error"):
                 st.session_state["comm_draft"] = draft
-                st.session_state["comm_sender_name"] = sender_name
-                st.session_state["comm_reply_to"] = reply_to
                 st.session_state["comm_draft_candidate_id"] = candidate_id
                 st.session_state["comm_draft_job_id"] = job_id
                 st.session_state["comm_draft_interview_id"] = interview_id
@@ -343,7 +351,8 @@ def _render_compose():
                 st.session_state["comm_draft_decision"] = decision
                 st.rerun()
             else:
-                st.error("Failed to generate communication draft.")
+                reason = draft.get("error") if draft else "Unknown error"
+                st.error(f"Failed to generate communication draft: {reason}")
 
     draft = st.session_state.get("comm_draft")
     if draft:
@@ -367,11 +376,10 @@ def _render_compose():
                 if uploaded_file and uploaded_file.size > 20 * 1024 * 1024:
                     st.error("Attachment size exceeds 20MB limit.")
                 else:
-                    # Use auto-populated values
+                    # Send from the signed-in HR account so it matches the draft signature.
                     candidate = candidate_map.get(candidate_id, {})
                     decision = candidate.get("status", "Application Received")
-                    sender_name = st.session_state.get("comm_sender_name", "HR Recruitment Team")
-                    reply_to = st.session_state.get("comm_reply_to", "hr@company.com")
+                    reply_to = sender_email
                     
                     payload = {
                         "candidate_id": candidate_id,
@@ -382,6 +390,7 @@ def _render_compose():
                         "interview_id": interview_id,
                         "sender_name": sender_name,
                         "reply_to_email": reply_to,
+                        **identity,
                     }
                     
                     if uploaded_file:

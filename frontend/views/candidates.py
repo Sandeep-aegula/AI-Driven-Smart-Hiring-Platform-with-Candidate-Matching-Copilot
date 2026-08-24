@@ -39,13 +39,13 @@ if "ranked_candidates" not in st.session_state:
 # HELPERS
 # ══════════════════════════════════════════════════════════════════════════════
 
-def call_ollama(prompt: str, model: str = "qwen2.5-coder:7b") -> str:
+def call_ollama(prompt: str, model: str = "gemma3:4b") -> str:
     """Call Ollama API directly and return text."""
     try:
         r = httpx.post(
             "http://localhost:11434/api/generate",
             json={"model": model, "prompt": prompt, "stream": False},
-            timeout=90.0
+            timeout=250.0
         )
         if r.status_code == 200:
             return r.json().get("response", "").strip()

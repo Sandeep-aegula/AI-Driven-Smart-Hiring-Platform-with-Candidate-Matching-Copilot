@@ -1,56 +1,173 @@
-import json
 import logging
+
 from backend.scripts.services.ai_candidate_service import _call_ollama
+from backend.scripts.services.email_identity import (
+    build_context,
+    finalize_draft,
+    signature_block,
+)
 
 logger = logging.getLogger(__name__)
 
-async def draft_candidate_email(candidate: dict, job_context: dict, email_type: str) -> dict:
-    prompt = f"""You are an expert HR AI. Draft an email to a candidate.
-Type of email: {email_type}
+# Every prompt carries this block so the model never has to invent an organisation,
+# a recruiter name or a contact address — the three things it used to leave as
+# "[Company Name]" style placeholders.
+_STYLE_RULES = """WRITING RULES (follow exactly):
+- Write the finished email. Never use placeholders, brackets, or fill-in markers such as [Company Name], [Your Name] or [Date].
+- Use only the facts given above. If a detail is not provided, leave it out instead of inventing or bracketing it.
+- Refer to the organisation by name: {company}.
+- Do not write a signature; the platform appends the official signature.
+- Keep it professional and concise: a greeting, two or three short paragraphs, and a closing line."""
 
-CANDIDATE: {candidate.get('name')}
-JOB: {job_context.get('title')}
+
+def _identity_block(context: dict) -> str:
+    return f"""ORGANISATION: {context['company']}
+SENT BY: {context['sender_name']} ({context['sender_email']})"""
+
+
+def _fallback(subject: str, body: str, context: dict, hr_email: str, hr_name: str) -> dict:
+    subject, body = finalize_draft(subject, body, context, hr_email, hr_name)
+    return {"subject": subject, "body": body}
+
+
+async def _generate(prompt: str, context: dict, hr_email: str, hr_name: str) -> dict | None:
+    """Run the model and clean the result. Returns None when the model is unavailable."""
+    result = await _call_ollama(prompt, json_format=True)
+    if not isinstance(result, dict) or "error" in result or not result.get("body"):
+        if isinstance(result, dict) and "error" in result:
+            logger.warning("Email draft model call failed: %s", result.get("error"))
+        return None
+
+    subject, body = finalize_draft(
+        result.get("subject", ""), result.get("body", ""), context, hr_email, hr_name
+    )
+    return {"subject": subject, "body": body}
+
+
+async def draft_candidate_email(
+    candidate: dict,
+    job_context: dict,
+    email_type: str,
+    hr_email: str = "",
+    hr_name: str = "",
+) -> dict:
+    context = build_context(candidate, job_context, None, hr_email, hr_name)
+    prompt = f"""You are an expert HR recruiter writing to a candidate.
+
+{_identity_block(context)}
+EMAIL TYPE: {email_type}
+CANDIDATE: {context['candidate_name']}
+ROLE: {context['job_title'] or 'the open role'}
+DEPARTMENT: {context['department'] or 'not specified'}
+LOCATION: {context['location'] or 'not specified'}
+
+{_STYLE_RULES.format(company=context['company'])}
 
 Respond EXACTLY in this JSON format:
 {{
-    "subject": "Email Subject",
-    "body": "The full body of the email. Use professional tone. Address the candidate by name."
+    "subject": "Email subject that names the role",
+    "body": "The full body of the email, addressed to the candidate by name."
 }}
 """
-    return await _call_ollama(prompt, json_format=True)
+    draft = await _generate(prompt, context, hr_email, hr_name)
+    if draft:
+        return draft
 
-async def draft_interview_email(candidate: dict, job_context: dict, interview_context: dict, email_mode: str) -> dict:
-    prompt = f"""You are an expert HR AI. Draft an email to a candidate regarding their interview.
-Mode: {email_mode}
+    role = context["job_title"] or "the role you applied for"
+    return _fallback(
+        f"{email_type} — {role}".strip(" —"),
+        f"Dear {context['candidate_name']},\n\n"
+        f"This message is regarding your application for {role} at {context['company']}.\n\n"
+        "Our recruitment team will be in touch with the next steps.",
+        context,
+        hr_email,
+        hr_name,
+    )
 
-CANDIDATE: {candidate.get('name')}
-JOB: {job_context.get('title')}
+
+async def draft_interview_email(
+    candidate: dict,
+    job_context: dict,
+    interview_context: dict,
+    email_mode: str,
+    hr_email: str = "",
+    hr_name: str = "",
+) -> dict:
+    context = build_context(candidate, job_context, interview_context, hr_email, hr_name)
+    decision = interview_context.get("decision") or "not specified"
+    prompt = f"""You are an expert HR recruiter writing to a candidate about their interview.
+
+{_identity_block(context)}
+MODE: {email_mode}
+CANDIDATE: {context['candidate_name']}
+ROLE: {context['job_title'] or 'the open role'}
 INTERVIEW DETAILS:
-- Date: {interview_context.get('date')}
-- Time: {interview_context.get('time')} {interview_context.get('timezone', 'UTC')}
-- Duration: {interview_context.get('duration')} mins
-- Round: {interview_context.get('round')}
-- Platform: {interview_context.get('meeting_platform')}
-- Link: {interview_context.get('meeting_link')}
-- Instructions: {interview_context.get('instructions')}
-- Decision: {interview_context.get('decision')}
+- Date: {context['date'] or 'not specified'}
+- Time: {context['time'] or 'not specified'} {context['timezone']}
+- Duration: {context['duration'] or 'not specified'} minutes
+- Round: {context['round'] or 'not specified'}
+- Mode: {context['mode'] or 'not specified'}
+- Meeting link: {context['meeting_link'] or 'not specified'}
+- Interviewer: {context['interviewer'] or 'not specified'}
+- Instructions: {interview_context.get('instructions') or 'none'}
+- Decision: {decision}
 
-If Mode is 'Invitation', write an interview invitation email with the schedule details.
-If Mode is 'Result', write an email based on the Decision (e.g. Selected, Rejected, Next Round).
+If MODE is 'Invitation', write an interview invitation that states the schedule details listed above.
+If MODE is 'Result', write the outcome email based on the Decision.
+
+{_STYLE_RULES.format(company=context['company'])}
 
 Respond EXACTLY in this JSON format:
 {{
-    "subject": "Email Subject",
-    "body": "The full body of the email. Use professional tone."
+    "subject": "Email subject",
+    "body": "The full body of the email."
 }}
 """
-    res = await _call_ollama(prompt, json_format=True)
-    if "error" in res:
-        return {
-            "subject": f"Interview {email_mode} - {job_context.get('title')}",
-            "body": f"Dear {candidate.get('name')},\n\nRegarding your interview for {job_context.get('title')}: {email_mode}.\n\nPlease check your portal for more details."
-        }
-    return res
+    draft = await _generate(prompt, context, hr_email, hr_name)
+    if draft:
+        return draft
+
+    role = context["job_title"] or "the open role"
+    return _fallback(
+        f"Interview {email_mode} — {role}",
+        f"Dear {context['candidate_name']},\n\n"
+        f"This message concerns your interview for {role} at {context['company']}.\n\n"
+        "Please check your candidate portal for the full details.",
+        context,
+        hr_email,
+        hr_name,
+    )
+
+
+def build_interview_invitation(context: dict, hr_email: str = "", hr_name: str = "") -> dict:
+    """Deterministic invitation used when the schedule is already confirmed."""
+    subject = f"Interview Invitation — {context['job_title']} — {context['round'] or 'Interview'}"
+    lines = [
+        f"Dear {context['candidate_name']},",
+        "",
+        f"Thank you for progressing to the next stage of the recruitment process for the "
+        f"{context['job_title']} position at {context['company']}.",
+        "",
+        "Your interview has been scheduled with the following details:",
+        "",
+        f"Interview Round: {context['round'] or 'Interview'}",
+        f"Date: {context['date']}",
+        f"Time: {context['time']} {context['timezone']}".rstrip(),
+        f"Mode: {context['mode']}",
+    ]
+    if context["interviewer"]:
+        lines.append(f"Interviewer: {context['interviewer']}")
+    if context["meeting_link"]:
+        lines.extend(["", "Meeting Link:", context["meeting_link"]])
+    elif context.get("location"):
+        lines.extend(["", "Location:", context["location"]])
+    lines.extend([
+        "",
+        "Please join the interview on time. If you are unable to attend, reply to this email and we will reschedule.",
+        "",
+        signature_block(hr_email, hr_name),
+    ])
+    return {"subject": subject, "body": "\n".join(lines)}
 
 
 async def draft_communication_email(
@@ -60,98 +177,86 @@ async def draft_communication_email(
     email_type: str,
     sender_name: str = "",
     reply_to_email: str = "",
+    hr_email: str = "",
+    hr_name: str = "",
 ) -> dict:
+    # The signed-in HR account is the sender; sender_name/reply_to_email remain
+    # supported for callers that pass them explicitly.
+    hr_email = hr_email or reply_to_email
+    hr_name = hr_name or sender_name
+
+    context = build_context(candidate, job_context, interview_context, hr_email, hr_name)
+
     if email_type == "Interview Invitation":
         if not interview_context:
             raise ValueError("No interview scheduled for this invitation.")
-        
-        job_title = job_context.get("title", "the position")
-        candidate_name = candidate.get("name", "Candidate")
-        round_name = interview_context.get("round", "Interview")
-        date = interview_context.get("date")
-        time = interview_context.get("time")
-        mode = interview_context.get("type", "Online")
-        interviewer = interview_context.get("recruiter_name", "Recruiter")
-        meeting_link = interview_context.get("meeting_link")
-        location = interview_context.get("location")
-        
-        if not date or not time or not mode:
+
+        context["location"] = str(interview_context.get("location") or "")
+        mode = context["mode"]
+        if not context["date"] or not context["time"] or not mode:
             raise ValueError("Required interview details (date, time, mode) are missing.")
-            
-        if mode.lower() == "online" and not meeting_link:
+        if mode.lower() == "online" and not context["meeting_link"]:
             raise ValueError("Meeting link is required for Online interviews.")
-        if mode.lower() == "in-person" and not location:
+        if mode.lower() in {"in-person", "offline", "onsite"} and not context["location"]:
             raise ValueError("Location is required for In-Person interviews.")
+        if not context["job_title"]:
+            raise ValueError("Linked job title is required for an interview invitation.")
 
-        subject = f"Interview Invitation — {job_title} — {round_name}"
-        
-        body_location_or_link = ""
-        if mode.lower() == "online":
-            body_location_or_link = f"Meeting Link:\n{meeting_link}"
-        else:
-            body_location_or_link = f"Location:\n{location}"
-            
-        body = f"""Dear {candidate_name},
+        return build_interview_invitation(context, hr_email, hr_name)
 
-Thank you for progressing to the next stage of the recruitment process for the {job_title} position.
-
-Your interview has been scheduled with the following details:
-
-Interview Round: {round_name}
-Date: {date}
-Time: {time}
-Mode: {mode}
-Interviewer: {interviewer}
-
-{body_location_or_link}
-
-Please join the interview on time.
-
-Best regards,
-HirePilot Recruitment Team"""
-        return {"subject": subject, "body": body}
-
-    round_label = interview_context.get("round") if interview_context else "N/A"
     match_score = candidate.get("match_score", 0)
-    current_title = candidate.get("current_title") or candidate.get("summary", "Candidate")
+    current_title = candidate.get("current_title") or candidate.get("summary") or "not specified"
 
-    prompt = f"""You are an expert HR AI. Draft a professional email to a candidate.
+    prompt = f"""You are an expert HR recruiter writing to a candidate.
 
-Email type: {email_type}
-Candidate: {candidate.get('name')}
-Role: {job_context.get('title', 'Unknown role')}
-Round: {round_label}
-Current title: {current_title}
-Match score: {match_score}%
+{_identity_block(context)}
+EMAIL TYPE: {email_type}
+CANDIDATE: {context['candidate_name']}
+ROLE: {context['job_title'] or 'the open role'}
+DEPARTMENT: {context['department'] or 'not specified'}
+ROUND: {context['round'] or 'not applicable'}
+CANDIDATE'S CURRENT TITLE: {current_title}
+MATCH SCORE: {match_score}%
 
-Use a clear, engaging tone and keep the email concise. If reply-to email or sender name is provided, include them in the signature.
+{_STYLE_RULES.format(company=context['company'])}
 
 Respond EXACTLY in this JSON format:
 {{
-    "subject": "Email Subject",
-    "body": "Full email body. Address the candidate by name."
+    "subject": "Email subject that names the role",
+    "body": "Full email body, addressed to the candidate by name."
 }}
 """
-    result = await _call_ollama(prompt, json_format=True)
-    if "error" in result:
-        body_prefix = f"Dear {candidate.get('name')},\n\n"
-        if email_type == "Offer Letter":
-            body_suffix = f"We are pleased to offer you the {job_context.get('title')} position."
-        elif email_type == "Rejection":
-            body_suffix = "After careful consideration, we are unable to move forward with your application at this time."
-        elif email_type == "Hold Notification":
-            body_suffix = "We are still reviewing your application and will share an update soon."
-        elif email_type == "Next Round Invitation":
-            body_suffix = f"You have been selected for the next round for the {job_context.get('title')} role."
-        else:
-            body_suffix = f"This note is regarding your application for {job_context.get('title')}."
+    draft = await _generate(prompt, context, hr_email, hr_name)
+    if draft:
+        return draft
 
-        body = f"{body_prefix}{body_suffix}\n\nBest regards,\n{sender_name or 'Recruitment Team'}"
-        if reply_to_email:
-            body += f"\nReply-To: {reply_to_email}"
+    role = context["job_title"] or "the role you applied for"
+    company = context["company"]
+    if email_type == "Offer Letter":
+        message = f"We are pleased to offer you the {role} position at {company}."
+    elif email_type == "Rejection":
+        message = (
+            f"After careful consideration of your application for {role} at {company}, "
+            "we are unable to move forward at this time. We appreciate the time you invested "
+            "in the process and wish you every success."
+        )
+    elif email_type == "Hold Notification":
+        message = (
+            f"Your application for {role} at {company} is still under review. "
+            "We will share an update as soon as a decision is made."
+        )
+    elif email_type == "Next Round Invitation":
+        message = (
+            f"You have been selected for the next round of the recruitment process for "
+            f"{role} at {company}. Our team will share the schedule shortly."
+        )
+    else:
+        message = f"This message is regarding your application for {role} at {company}."
 
-        return {
-            "subject": f"{email_type} - {job_context.get('title', '')}".strip(),
-            "body": body,
-        }
-    return result
+    return _fallback(
+        f"{email_type} — {role}".strip(" —"),
+        f"Dear {context['candidate_name']},\n\n{message}",
+        context,
+        hr_email,
+        hr_name,
+    )

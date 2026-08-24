@@ -1117,6 +1117,7 @@ def render_hr_login():
                     )
             
                 else:
+                    from frontend.components import api_client
                     from frontend.components.api_client import login_user
             
                     try:
@@ -1129,8 +1130,14 @@ def render_hr_login():
                             # Mark the HR user as authenticated
                             st.session_state.is_authenticated = True
             
-                            # Save the logged-in HR email
+                            # Save the logged-in HR email; it is the sender of every
+                            # candidate email generated in this session.
                             st.session_state.hr_email = email
+
+                            profile = api_client.get_current_hr_user()
+                            st.session_state.hr_name = (
+                                (profile or {}).get("name") or "HR Recruitment Team"
+                            )
             
                             # Open the HR portal
                             open_hr_portal()

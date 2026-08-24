@@ -10,12 +10,16 @@ from __future__ import annotations
 
 import httpx
 
-API_URL = "http://localhost:8000"
+API_URL = "http://localhost:8010"
 
 # AI calls (question generation, transcription, evaluation) can each take up
 # to ~90s on CPU-only Ollama inference -- give them room rather than timing
-# out mid-call.
-_LONG_TIMEOUT = 240.0
+# out mid-call. All Ollama calls across the whole backend now share one
+# semaphore (see backend/scripts/services/ollama_semaphore.py), so a call
+# here can also spend real time simply queued behind an unrelated feature
+# before it starts generating -- the extra headroom over the backend's own
+# 240s ceiling covers that queueing time.
+_LONG_TIMEOUT = 300.0
 
 
 def get_context(interview_id: int) -> dict | None:

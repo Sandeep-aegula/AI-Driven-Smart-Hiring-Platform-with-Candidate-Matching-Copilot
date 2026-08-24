@@ -432,7 +432,7 @@ def render_ai_assistant() -> None:
                     const typingRow = addTypingIndicator();
                     
                     try {
-                        const response = await fetch('http://localhost:8000/api/assistant/chat', {
+                        const response = await fetch('http://localhost:8010/api/assistant/chat', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({
