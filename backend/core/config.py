@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import os
 from dataclasses import dataclass
@@ -13,6 +13,13 @@ load_dotenv(Path(__file__).resolve().parents[2] / '.env')
 class Settings:
     app_name: str = "AI Recruitment & Talent Management Copilot"
     api_prefix: str = "/api"
+    backend_url: str = os.getenv("BACKEND_URL", "http://localhost:8000")
+    allowed_origins: str = os.getenv("ALLOWED_ORIGINS", "http://localhost:8501,http://127.0.0.1:8501")
+    
+    @property
+    def cors_origins(self) -> list[str]:
+        return [origin.strip() for origin in self.allowed_origins.split(",") if origin.strip()]
+
     database_url: str = os.getenv(
         "DATABASE_URL",
         "mysql+aiomysql://hirepilot_user:hirepilot_password@localhost:3306/hirepilot_db",

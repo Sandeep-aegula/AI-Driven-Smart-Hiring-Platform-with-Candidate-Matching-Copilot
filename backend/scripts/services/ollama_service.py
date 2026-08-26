@@ -6,9 +6,11 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
-OLLAMA_CHAT_URL = "http://localhost:11434/api/chat"
-MODEL_NAME = "qwen2.5-coder:7b"
+from backend.core.config import settings
+
+OLLAMA_URL = f"{settings.ollama_base_url}/api/generate"
+OLLAMA_CHAT_URL = f"{settings.ollama_base_url}/api/chat"
+MODEL_NAME = settings.ollama_model
 SYSTEM_PROMPT = """You are HirePilot AI.
 
 You are the official AI assistant for the AI Recruitment and Talent Management Copilot application.
@@ -266,14 +268,14 @@ class OllamaService:
 
     async def health_check(self) -> bool:
         try:
-            resp = await self.client.get("http://localhost:11434/", timeout=2.0)
+            resp = await self.client.get(f"{settings.ollama_base_url}/", timeout=2.0)
             return resp.status_code == 200
         except Exception:
             return False
 
     async def list_models(self) -> list[str]:
         try:
-            resp = await self.client.get("http://localhost:11434/api/tags", timeout=5.0)
+            resp = await self.client.get(f"{settings.ollama_base_url}/api/tags", timeout=5.0)
             if resp.status_code == 200:
                 data = resp.json()
                 return [m.get("name", "") for m in data.get("models", [])]

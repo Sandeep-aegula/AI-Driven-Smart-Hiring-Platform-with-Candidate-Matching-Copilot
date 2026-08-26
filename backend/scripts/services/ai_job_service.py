@@ -8,8 +8,9 @@ from backend.schemas.entities import AIGeneratedJobDraft
 
 logger = logging.getLogger(__name__)
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
-OLLAMA_MODEL = "qwen2.5-coder:7b"
+from backend.core.config import settings
+OLLAMA_URL = f"{settings.ollama_base_url}/api/generate"
+OLLAMA_MODEL = settings.ollama_model
 TIMEOUT_SECONDS = 30.0
 
 def parse_document(file_bytes: bytes, filename: str) -> str:

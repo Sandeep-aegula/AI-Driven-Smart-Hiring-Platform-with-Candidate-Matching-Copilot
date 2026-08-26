@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import httpx
 
-API_URL = "http://localhost:8000"
+from frontend.config import BACKEND_URL
+
+API_URL = BACKEND_URL
 
 # AI calls (question generation, transcription, evaluation) can each take up
 # to ~90s on CPU-only Ollama inference -- give them room rather than timing

@@ -1,4 +1,4 @@
-﻿# Python cache files - all folders
+# Python cache files - all folders
 __pycache__/
 **/__pycache__/
 *.pyc
@@ -16,6 +16,7 @@ env/
 .env
 .env.*
 *.env
+!.env.example
 
 # Databases & local configs
 *.db

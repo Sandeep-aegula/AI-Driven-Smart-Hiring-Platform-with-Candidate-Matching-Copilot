@@ -8,6 +8,7 @@ navigating back to the AI Screening page doesn't re-run the model.
 
 import streamlit as st
 from typing import Optional
+from frontend.config import BACKEND_URL
 
 
 @st.cache_resource(show_spinner=False)
@@ -45,7 +46,7 @@ def cached_screen(candidate_id: str, job_id: str) -> Optional[dict]:
     try:
         import httpx
         resp = httpx.get(
-            "http://localhost:8000/ai-screening",
+            f"{BACKEND_URL}/ai-screening",
             params={"candidate_id": candidate_id, "job_id": job_id},
             timeout=120.0,
         )
@@ -64,7 +65,7 @@ def cached_generate_questions(stage: str, skills_key: str) -> list:
         import httpx, json
         skills = json.loads(skills_key)
         resp = httpx.post(
-            "http://localhost:8000/interviews/generate-questions",
+            f"{BACKEND_URL}/interviews/generate-questions",
             json={"stage": stage, "skills": skills},
             timeout=90.0,
         )

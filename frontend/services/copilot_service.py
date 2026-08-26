@@ -15,7 +15,7 @@ ROOT = os.path.normpath(
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-BACKEND_URL = os.getenv("HIREPILOT_BACKEND_URL", "http://localhost:8000")
+from frontend.config import BACKEND_URL
 CHAT_ENDPOINT = f"{BACKEND_URL}/copilot/chat"
 HISTORY_ENDPOINT = f"{BACKEND_URL}/copilot/session"
 SUGGESTIONS_ENDPOINT = f"{BACKEND_URL}/copilot/suggestions"

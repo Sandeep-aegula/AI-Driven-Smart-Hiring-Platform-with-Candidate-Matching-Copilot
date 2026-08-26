@@ -5,6 +5,7 @@ import streamlit as st
 import plotly.graph_objects as go
 from frontend.components import api_client
 from frontend.services.cache import get_jobs_cached, get_candidates_cached, get_job_cached, get_candidate_cached, invalidate_candidates, cached_screen, invalidate_screening
+from frontend.config import BACKEND_URL
 
 
 def render_ai_screening() -> None:
@@ -91,7 +92,7 @@ def render_ai_screening() -> None:
                 # Try alternative endpoint name
                 try:
                     import httpx
-                    r = httpx.get("http://localhost:8000/ai-screening",
+                    r = httpx.get(f"{BACKEND_URL}/ai-screening",
                                   params={"candidate_id": cand_id, "job_id": job_id}, timeout=90.0)
                     result = r.json() if r.status_code == 200 else None
                 except Exception:

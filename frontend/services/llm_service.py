@@ -2,12 +2,13 @@
 from typing import Optional, List, Dict, Any
 import httpx
 
+from frontend.config import BACKEND_URL
 
 class LLMService:
     """Service for communicating with LLM providers."""
 
     def __init__(self):
-        self.backend_url = "http://localhost:8000"
+        self.backend_url = BACKEND_URL
         self._client: Optional[httpx.Client] = None
 
     def _get_client(self) -> httpx.Client:

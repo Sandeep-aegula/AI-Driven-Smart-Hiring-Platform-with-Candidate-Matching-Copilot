@@ -14,7 +14,8 @@ from frontend.utils.chat_utils import (
     auto_scroll_to_bottom,
 )
 
-BACKEND_URL = "http://localhost:8000"
+from frontend.config import BACKEND_URL
+BACKEND_URL = BACKEND_URL
 ASSISTANT_CHAT_ENDPOINT = f"{BACKEND_URL}/copilot/chat"
 ASSISTANT_HISTORY_ENDPOINT = f"{BACKEND_URL}/copilot/session"
 

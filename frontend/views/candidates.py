@@ -13,6 +13,7 @@ if project_root not in sys.path:
 
 from frontend.components import api_client
 from frontend.services.cache import get_candidates_cached
+from frontend.config import OLLAMA_URL
 from frontend.services.app_state import AppState
 from frontend.components.page_utils import setup_page, render_sidebar_footer
 
@@ -43,7 +44,7 @@ def call_ollama(prompt: str, model: str = "qwen2.5-coder:7b") -> str:
     """Call Ollama API directly and return text."""
     try:
         r = httpx.post(
-            "http://localhost:11434/api/generate",
+            f"{OLLAMA_URL}/api/generate",
             json={"model": model, "prompt": prompt, "stream": False},
             timeout=90.0
         )

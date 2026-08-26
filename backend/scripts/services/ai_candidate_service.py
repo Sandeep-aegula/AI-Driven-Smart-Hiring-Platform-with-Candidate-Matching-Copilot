@@ -5,8 +5,9 @@ from typing import Optional, Dict, Any, List
 
 logger = logging.getLogger(__name__)
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
-OLLAMA_MODEL = "qwen2.5-coder:7b"
+from backend.core.config import settings
+OLLAMA_URL = f"{settings.ollama_base_url}/api/generate"
+OLLAMA_MODEL = settings.ollama_model
 TIMEOUT_SECONDS = 180.0
 
 async def _call_ollama(prompt: str, json_format: bool = True, schema: Optional[dict] = None, num_predict: int = 2048) -> Any:

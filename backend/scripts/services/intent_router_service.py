@@ -7,8 +7,10 @@ from backend.scripts.services.copilot_context_service import get_system_context
 
 logger = logging.getLogger(__name__)
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "qwen2.5-coder:7b"
+from backend.core.config import settings
+
+OLLAMA_URL = f"{settings.ollama_base_url}/api/generate"
+MODEL_NAME = settings.ollama_model
 
 class CopilotResponse(BaseModel):
     reply: str

@@ -4,7 +4,8 @@ import asyncio
 import streamlit as st
 
 logger = logging.getLogger(__name__)
-API_URL = "http://localhost:8000"
+from frontend.config import BACKEND_URL
+API_URL = BACKEND_URL
 BASE_URL = API_URL  # alias for views that reference api_client.BASE_URL
 
 def _get_headers():

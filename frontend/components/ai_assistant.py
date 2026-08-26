@@ -1,6 +1,8 @@
 import streamlit as st
 import base64
 
+from frontend.config import BACKEND_URL
+
 def render_ai_assistant() -> None:
     """
     Render a true floating AI assistant by injecting a vanilla JS application directly 
@@ -490,6 +492,7 @@ def render_ai_assistant() -> None:
     </html>
     """
     
+    html_payload = html_payload.replace("http://localhost:8000", BACKEND_URL)
     st.components.v1.html(
         html_payload,
         height=0,

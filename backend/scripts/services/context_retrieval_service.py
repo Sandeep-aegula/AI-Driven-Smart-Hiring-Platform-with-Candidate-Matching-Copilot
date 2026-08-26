@@ -45,8 +45,9 @@ async def detect_intent(user_message: str) -> list[str]:
             "options": {"temperature": 0.0, "num_predict": 50},
         }
         
+        from backend.core.config import settings
         resp = await ollama_service.client.post(
-            "http://localhost:11434/api/generate",
+            f"{settings.ollama_base_url}/api/generate",
             json=payload,
             timeout=10.0,
         )

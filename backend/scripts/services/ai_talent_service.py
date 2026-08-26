@@ -5,8 +5,9 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-OLLAMA_API_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "qwen2.5-coder:7b"
+from backend.core.config import settings
+OLLAMA_API_URL = f"{settings.ollama_base_url}/api/generate"
+OLLAMA_MODEL = settings.ollama_model
 
 async def generate_talent_insights(employee_data: dict) -> dict:
     """

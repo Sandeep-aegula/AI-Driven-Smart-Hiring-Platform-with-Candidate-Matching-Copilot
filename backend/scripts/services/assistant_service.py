@@ -6,8 +6,9 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-OLLAMA_API_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "qwen2.5-coder:7b"
+from backend.core.config import settings
+OLLAMA_API_URL = f"{settings.ollama_base_url}/api/generate"
+MODEL_NAME = settings.ollama_model
 
 # Load prompts
 PROMPTS_DIR = Path(__file__).parent.parent.parent / "frontend" / "prompts"
