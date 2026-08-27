@@ -206,7 +206,7 @@ def _communication_response(communication: Communication, candidate: Candidate, 
         "generated_at": communication.generated_at.isoformat(timespec="seconds") if communication.generated_at else _iso_now(),
         "job_id": communication.job_id,
         "job_title": job.title if job else "",
-        "round_name": interview.round if interview else communication.recruitment_round,
+        "round_name": (interview.round if interview else communication.recruitment_round) or "",
         "interview_mode": interview.type if interview else "",
         "interview_date": interview_date if interview else "",
         "interview_time": interview_time if interview else "",
@@ -705,8 +705,10 @@ async def save_interview_draft(communication_id: int, payload: CommunicationDraf
             raise HTTPException(status_code=404, detail="Communication not found")
         if not candidate:
             raise HTTPException(status_code=404, detail="Candidate not found")
-        if not interview:
-            raise HTTPException(status_code=404, detail="Interview not found for communication")
+        # No interview requirement: generate-draft already produces drafts for
+        # communications with no interview (generic notices, and records whose
+        # interview was later deleted). Refusing to save an edit to a draft the
+        # same page just generated left those stuck as read-only.
 
         communication.subject = payload.subject
         communication.message = payload.body
@@ -726,8 +728,11 @@ async def cancel_interview_communication(communication_id: int):
         communication, candidate, job, interview = await _load_communication_bundle(session, communication_id)
         if not communication:
             raise HTTPException(status_code=404, detail="Communication not found")
-        if not candidate or not interview:
+        if not candidate:
             raise HTTPException(status_code=404, detail="Communication context not found")
+        # Cancelling is about the communication, not the interview -- a record
+        # whose interview is gone is exactly the one an HR user wants to clear
+        # out of the pending queue.
 
         communication.status = "cancelled"
         communication.error_message = ""

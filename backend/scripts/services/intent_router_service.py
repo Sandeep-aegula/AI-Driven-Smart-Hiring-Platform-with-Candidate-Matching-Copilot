@@ -5,11 +5,13 @@ from pydantic import BaseModel
 
 from backend.scripts.services.copilot_context_service import get_system_context
 from backend.scripts.services.ollama_semaphore import OLLAMA_SEMAPHORE
+from backend.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "gemma3:4b"
+_OLLAMA_BASE = settings.ollama_base_url.rstrip("/")
+OLLAMA_URL = f"{_OLLAMA_BASE}/api/generate"
+MODEL_NAME = settings.ollama_model
 
 class CopilotResponse(BaseModel):
     reply: str

@@ -5,6 +5,7 @@ import uuid
 from typing import Optional, List, Dict, Any
 import streamlit as st
 import httpx
+from backend.core.config import settings
 from frontend.services.knowledge_service import KnowledgeService
 from frontend.services.context_service import ContextService
 from frontend.services.llm_service import llm_service
@@ -14,7 +15,7 @@ from frontend.utils.chat_utils import (
     auto_scroll_to_bottom,
 )
 
-BACKEND_URL = "http://localhost:8010"
+BACKEND_URL = settings.backend_url.rstrip("/")
 ASSISTANT_CHAT_ENDPOINT = f"{BACKEND_URL}/copilot/chat"
 ASSISTANT_HISTORY_ENDPOINT = f"{BACKEND_URL}/copilot/session"
 

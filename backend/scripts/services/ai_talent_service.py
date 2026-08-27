@@ -3,11 +3,13 @@ import logging
 import asyncio
 import httpx
 from backend.scripts.services.ollama_semaphore import OLLAMA_SEMAPHORE
+from backend.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-OLLAMA_API_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "gemma3:4b"
+_OLLAMA_BASE = settings.ollama_base_url.rstrip("/")
+OLLAMA_API_URL = f"{_OLLAMA_BASE}/api/generate"
+MODEL_NAME = settings.ollama_model
 
 async def generate_talent_insights(employee_data: dict) -> dict:
     """

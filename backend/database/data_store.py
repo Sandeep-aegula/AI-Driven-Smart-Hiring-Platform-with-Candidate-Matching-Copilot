@@ -335,7 +335,22 @@ class RecruitmentDataStore:
             await session.refresh(candidate)
             return model_to_dict(candidate)
 
-    async def add_email_history(self, candidate_id: int, **kwargs) -> dict:
+    async def add_email_history(
+        self,
+        candidate_id: int,
+        subject: str = "",
+        body: str = "",
+        **kwargs,
+    ) -> dict:
+        """Record a sent or drafted email against the candidate.
+
+        ``subject`` and ``body`` are named parameters because every caller has
+        always passed them positionally -- only the signature disagreed, which
+        made the send endpoint raise ``TypeError: takes 2 positional arguments
+        but 4 were given`` after the mail had already gone out. The returned
+        record carries the full set of EmailRecord fields so the route can
+        serialise it.
+        """
         # In the schema we don't have email_history table yet, but we will store it in notes or ignore if not strict.
         # Actually in original JSON it was in candidate["email_history"]. We can just add it to candidate.notes for now.
         async with get_db_session() as session:
@@ -343,16 +358,28 @@ class RecruitmentDataStore:
             res = await session.execute(stmt)
             candidate = res.scalar_one_or_none()
             if not candidate: raise ValueError("Candidate not found")
-            
+
             notes = list(candidate.notes) if candidate.notes else []
-            kwargs["created_at"] = datetime.utcnow().isoformat()
-            kwargs["sent_at"] = kwargs.get("sent_at") or kwargs["created_at"]
-            kwargs["is_email"] = True
-            notes.append(kwargs)
+            now = datetime.utcnow().isoformat()
+            record = {
+                "subject": subject or "",
+                "body": body or "",
+                "status": kwargs.pop("status", "sent"),
+            }
+            record.update(kwargs)
+            record["created_at"] = now
+            record["sent_at"] = record.get("sent_at") or now
+            record["is_email"] = True
+            # Notes hold both emails and plain comments, so number the emails
+            # among themselves rather than by position in the whole list.
+            record["id"] = 1 + sum(
+                1 for note in notes if isinstance(note, dict) and note.get("is_email")
+            )
+            notes.append(record)
             candidate.notes = notes
-            
+
             await session.commit()
-            return kwargs
+            return record
 
     # --- Application Operations ---
     async def create_application(self, payload: ApplicationCreate) -> dict:
@@ -384,7 +411,9 @@ class RecruitmentDataStore:
     # --- Resume & Upload Operations ---
     async def list_recent_uploads(self, limit: int = 10) -> list[dict]:
         async with get_db_session() as session:
-            stmt = select(ResumeData).order_by(desc(ResumeData.created_at)).limit(limit)
+            # id breaks the tie: several resumes uploaded in the same second
+            # share a created_at, and without it their order is arbitrary.
+            stmt = select(ResumeData).order_by(desc(ResumeData.created_at), desc(ResumeData.id)).limit(limit)
             res = await session.execute(stmt)
             from backend.scripts.services.recruitment import _normalize_resume_record
             return [_normalize_resume_record(model_to_dict(u)) for u in res.scalars().all()]

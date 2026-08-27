@@ -10,7 +10,9 @@ import asyncio
 from datetime import datetime, timedelta
 
 
-BASE_URL = "http://localhost:8000"
+from backend.core.config import settings
+
+BASE_URL = settings.backend_url.rstrip("/")
 client = httpx.Client(timeout=30.0)
 
 
@@ -487,7 +489,7 @@ def run_all_tests():
 
 if __name__ == "__main__":
     print("\nStarting Candidate Management System Tests...")
-    print("Ensure the backend server is running at http://localhost:8000\n")
+    print(f"Ensure the backend server is running at {BASE_URL}\n")
 
     try:
         # Quick connectivity check

@@ -216,7 +216,20 @@ with col_right:
         else:
             cand_data_map = {c["name"]: c for c in candidates}
             selected_cand_name = st.selectbox("Candidate *", list(cand_data_map.keys()))
-            stage = st.selectbox("Interview Stage", ["Technical Assessment", "Coding Round", "HR Culture Fit", "System Design"])
+            # "AI Interview" is the round the AI Interviews page looks for
+            # (list_screen.py filters on Round == "AI Interview"). Without it
+            # here there was no way to schedule one, so that page could only
+            # ever be empty while telling the user to come and pick it.
+            stage = st.selectbox(
+                "Interview Stage",
+                ["Technical Assessment", "Coding Round", "HR Culture Fit", "System Design",
+                 "AI Interview"],
+            )
+            if stage == "AI Interview":
+                st.caption(
+                    "The candidate answers by voice and is scored automatically. "
+                    "Run it from the **AI Interviews** page once it is scheduled."
+                )
             interviewer = st.text_input("Assign Interviewer", value="Ava Morgan")
             
             c_date, c_time = st.columns(2)

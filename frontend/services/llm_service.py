@@ -1,13 +1,14 @@
 """services/llm_service.py - LLM service for AI Assistant. Service for communicating with LLM providers. """
 from typing import Optional, List, Dict, Any
 import httpx
+from backend.core.config import settings
 
 
 class LLMService:
     """Service for communicating with LLM providers."""
 
     def __init__(self):
-        self.backend_url = "http://localhost:8010"
+        self.backend_url = settings.backend_url.rstrip("/")
         self._client: Optional[httpx.Client] = None
 
     def _get_client(self) -> httpx.Client:

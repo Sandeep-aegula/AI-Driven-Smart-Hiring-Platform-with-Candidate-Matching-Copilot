@@ -90,7 +90,10 @@ def _render_job_detail_page() -> None:
             with c1:
                 full_name = st.text_input("Full Name *")
                 email = st.text_input("Email Address *")
-                phone = st.text_input("Phone Number")
+                # The backend requires a phone number, and the other apply
+                # form already marks it required -- left unmarked here, an
+                # applicant could submit without one and get a 422 back.
+                phone = st.text_input("Phone Number *")
             with c2:
                 location = st.text_input("Current Location")
                 linkedin = st.text_input("LinkedIn URL")
@@ -114,8 +117,11 @@ def _render_job_detail_page() -> None:
             consent = st.checkbox("I consent to the processing of my application data.")
             submitted = st.form_submit_button("Submit Application", type="primary", use_container_width=True)
             if submitted:
-                if not full_name or not email:
-                    st.error("Please fill in Full Name and Email Address.")
+                missing = [label for label, value in (
+                    ("Full Name", full_name), ("Email Address", email), ("Phone Number", phone),
+                ) if not str(value).strip()]
+                if missing:
+                    st.error("Please fill in " + ", ".join(missing) + ".")
                 elif not resume_file:
                     st.error("Please upload a resume.")
                 elif not consent:
@@ -136,11 +142,13 @@ def _render_job_detail_page() -> None:
                             filename=resume_file.name,
                             mime_type=resume_file.type or "application/octet-stream",
                         )
-                        if result:
+                        if result and not result.get("error"):
                             st.success(result.get("message") or "Application submitted successfully.")
                             st.session_state.selected_public_job = None
                             st.session_state.public_page = "Careers"
                             st.rerun()
+                        elif result and result.get("error"):
+                            st.error(result["error"])
                         else:
                             st.error("Failed to submit application. Please try again later.")
                     except Exception as exc:

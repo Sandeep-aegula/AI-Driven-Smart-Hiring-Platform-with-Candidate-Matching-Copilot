@@ -31,9 +31,12 @@
  * No camera. Voice only: TTS (speechSynthesis) for the AI interviewer,
  * live SpeechRecognition (interim + final results) for the candidate,
  * with a 5-second continuous-silence timer to auto-finalize each answer.
- * A one-click gate requests real OS-level full-screen (not just filling the
- * browser viewport) before the interview starts, since the Fullscreen API
- * requires a direct user gesture.
+ * Two gates run before any question is asked. The first requests real
+ * OS-level full-screen (not just filling the browser viewport), since the
+ * Fullscreen API requires a direct user gesture. The second is a dedicated
+ * "Start Interview" button, so entering full-screen no longer launches the
+ * interview by itself -- the candidate gets a beat to settle in, and the
+ * first question is spoken from its own click.
  */
 
 function sendToStreamlit(type, data) {
@@ -71,7 +74,8 @@ let lastSpeechTime = 0;
 let silenceTimer = null;
 let tornDown = false;
 let els = null; // cached DOM refs into the portaled overlay
-let gateDismissed = false;
+let fullscreenEntered = false;   // the full-screen gate has been passed
+let gateDismissed = false;       // the candidate has pressed Start Interview
 let pendingQuestionText = null;
 
 function waveBarsHtml(cls) {
@@ -154,6 +158,8 @@ function buildOverlay() {
       #${ROOT_ID} .primary-btn:hover { transform: translateY(-1px); box-shadow: 0 14px 30px rgba(99,102,241,0.55); }
       #${ROOT_ID} .primary-btn:active { transform: translateY(0); }
       #${ROOT_ID} .gate-hint { margin-top: 16px; font-size: 0.76rem; color: #5B6478; }
+      #${ROOT_ID} .gate-steps { margin: 0 0 22px 0; font-size: 0.74rem; font-weight: 700;
+        letter-spacing: 0.09em; text-transform: uppercase; color: #6366F1; }
 
       /* ---- Completion view (shown after the final question) ---- */
       #${ROOT_ID} .completion-panel { display: flex; flex-direction: column; align-items: center; text-align: center;
@@ -300,10 +306,20 @@ function buildOverlay() {
     <div class="stage">
       <div class="gate-panel" id="ai-iv-gate">
         <div class="gate-icon">🖥️</div>
+        <div class="gate-steps">Step 1 of 2</div>
         <h2 class="gate-title">Ready to begin?</h2>
-        <p class="gate-desc">Click below to enter full-screen mode and start your voice interview. The AI interviewer will speak each question aloud -- just answer naturally.</p>
-        <button class="primary-btn" id="ai-iv-gate-btn">Enter Full Screen &amp; Start</button>
+        <p class="gate-desc">Click below to enter full-screen mode. Nothing starts yet -- you will get a Start button once you are in full screen.</p>
+        <button class="primary-btn" id="ai-iv-gate-btn">Enter Full Screen</button>
         <div class="gate-hint">Your microphone is already enabled from the previous step.</div>
+      </div>
+
+      <div class="gate-panel" id="ai-iv-start-gate" style="display:none;">
+        <div class="gate-icon">🎤</div>
+        <div class="gate-steps">Step 2 of 2</div>
+        <h2 class="gate-title">Start your interview</h2>
+        <p class="gate-desc">The AI interviewer will speak the first question as soon as you press Start, then listen for your answer. Take a moment -- the interview begins only when you are ready.</p>
+        <button class="primary-btn" id="ai-iv-start-btn">▶&nbsp;&nbsp;Start Interview</button>
+        <div class="gate-hint">Answer out loud; the interview moves on by itself once you stop speaking.</div>
       </div>
 
       <div class="interview-content" id="ai-iv-interview-content" style="display:none;">
@@ -367,6 +383,8 @@ function buildOverlay() {
     footerNote: root.querySelector("#ai-iv-footer-note"),
     gate: root.querySelector("#ai-iv-gate"),
     gateBtn: root.querySelector("#ai-iv-gate-btn"),
+    startGate: root.querySelector("#ai-iv-start-gate"),
+    startBtn: root.querySelector("#ai-iv-start-btn"),
     interviewContent: root.querySelector("#ai-iv-interview-content"),
     avatarWrap: root.querySelector("#ai-iv-avatar-wrap"),
     waveRow: root.querySelector("#ai-iv-wave-row"),
@@ -385,7 +403,8 @@ function buildOverlay() {
     completionBtn: root.querySelector("#ai-iv-completion-btn"),
   };
 
-  els.gateBtn.onclick = dismissGate;
+  els.gateBtn.onclick = enterFullScreenGate;
+  els.startBtn.onclick = startInterview;
   els.completionBtn.onclick = onBackToListClick;
 
   parentDoc.addEventListener("visibilitychange", onVisibilityChange);
@@ -422,16 +441,29 @@ function exitFullscreenSafely() {
 function showSection(name) {
   if (!els) return;
   els.gate.style.display = name === "gate" ? "flex" : "none";
+  els.startGate.style.display = name === "start" ? "flex" : "none";
   els.interviewContent.style.display = name === "interview" ? "flex" : "none";
   els.completion.style.display = name === "completion" ? "flex" : "none";
   els.progressWrap.style.display = name === "interview" ? "block" : "none";
   els.footerNote.style.display = name === "interview" ? "block" : "none";
 }
 
-function dismissGate() {
+// Step 1: take the full-screen gesture, then hand over to the Start panel.
+// Deliberately does NOT begin the interview -- entering full-screen and
+// starting are two separate, explicit clicks.
+function enterFullScreenGate() {
+  if (fullscreenEntered) return;
+  fullscreenEntered = true;
+  requestFullscreenSafely();
+  showSection("start");
+}
+
+// Step 2: the dedicated Start button. The first question is spoken from
+// this click, which also doubles as the user gesture Chrome wants before
+// speechSynthesis and getUserMedia will run.
+function startInterview() {
   if (gateDismissed) return;
   gateDismissed = true;
-  requestFullscreenSafely();
   showSection("interview");
   if (pendingQuestionText) speakQuestion(pendingQuestionText);
 }
@@ -711,7 +743,9 @@ function onRender(args) {
       speakQuestion(args.question);
     } else {
       pendingQuestionText = args.question;
-      showSection("gate");
+      // Stay on whichever pre-start panel the candidate is on -- a re-render
+      // must not throw them back to the full-screen gate they already passed.
+      showSection(fullscreenEntered ? "start" : "gate");
     }
   }
 }

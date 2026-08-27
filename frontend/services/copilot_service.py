@@ -2,6 +2,7 @@
 import io
 import json
 import os
+from backend.core.config import settings
 import sys
 import time
 from typing import Optional
@@ -15,7 +16,7 @@ ROOT = os.path.normpath(
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-BACKEND_URL = os.getenv("HIREPILOT_BACKEND_URL", "http://localhost:8010")
+BACKEND_URL = os.getenv("HIREPILOT_BACKEND_URL") or settings.backend_url.rstrip("/")
 CHAT_ENDPOINT = f"{BACKEND_URL}/copilot/chat"
 HISTORY_ENDPOINT = f"{BACKEND_URL}/copilot/session"
 SUGGESTIONS_ENDPOINT = f"{BACKEND_URL}/copilot/suggestions"

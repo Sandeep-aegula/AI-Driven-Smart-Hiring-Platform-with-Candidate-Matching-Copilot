@@ -2,16 +2,37 @@ import httpx
 import logging
 import asyncio
 import streamlit as st
+from backend.core.config import settings
 
 logger = logging.getLogger(__name__)
-API_URL = "http://localhost:8010"
+API_URL = settings.backend_url.rstrip("/")
 BASE_URL = API_URL  # alias for views that reference api_client.BASE_URL
 
 def hr_identity() -> dict:
-    """The HR account this session is signed in as, used as the email sender."""
+    """The HR account this session is signed in as, used as the email sender.
+
+    The identity is normally stashed at login, but not every login screen did
+    that -- the one on the public home page saved only the token -- so a
+    perfectly valid session could still report "no signed-in HR email". The
+    token is the real source of truth, so fall back to reading the profile
+    from it and cache the result for the rest of the session.
+    """
+    email = st.session_state.get("hr_email") or ""
+    name = st.session_state.get("hr_name") or ""
+    if email and name:
+        return {"hr_email": email, "hr_name": name}
+
+    if st.session_state.get("token"):
+        profile = get_current_hr_user() or {}
+        email = email or profile.get("email") or ""
+        name = name or profile.get("name") or ""
+        if email:
+            st.session_state.hr_email = email
+            st.session_state.hr_name = name or "HR Recruitment Team"
+
     return {
-        "hr_email": st.session_state.get("hr_email") or "",
-        "hr_name": st.session_state.get("hr_name") or "",
+        "hr_email": email,
+        "hr_name": name or st.session_state.get("hr_name") or "",
     }
 
 
@@ -166,14 +187,43 @@ def generate_interview_draft(comm_id, regenerate=False):
         return {"error": str(e)}
 
 
+# Sending is the slowest thing this client does: SMTP connect, STARTTLS,
+# login, send, then the backend's DB writes.
+SEND_TIMEOUT_SECONDS = 60.0
+
+
+def _send_failure_payload(resp, fallback_message: str) -> dict:
+    """Turn a failed send response into the {success, message, ...} shape the
+    Communications page renders, keeping the server's own explanation."""
+    try:
+        body = resp.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    message = body.get("message") or body.get("error_message") or body.get("detail") or fallback_message
+    return {
+        "success": False,
+        "sent": body.get("sent", 0),
+        "failed": body.get("failed", 0),
+        "message": message,
+        "error_message": message,
+        "status": body.get("status", "failed"),
+    }
+
+
 def send_interview_draft(comm_id):
     """Send a previously generated/saved interview communication draft."""
     try:
         resp = httpx.post(
             f"{API_URL}/communications/{comm_id}/send",
-            timeout=30.0,
+            timeout=SEND_TIMEOUT_SECONDS,
         )
-        return resp.json() if resp.status_code == 200 else None
+        if resp.status_code == 200:
+            return resp.json()
+        # A failed send still answers with why it failed -- hand that back
+        # instead of None so the page can show the real reason.
+        return _send_failure_payload(resp, "Failed to send the interview invitation.")
     except Exception as e:
         logger.error(f"Error sending interview draft: {e}")
         return None
@@ -199,7 +249,9 @@ def save_interview_draft(comm_id, subject, body):
 def cancel_interview_communication(comm_id):
     """Cancel a pending interview communication record."""
     try:
-        resp = httpx.post(
+        # The route is declared as PUT; POSTing here returned 405 and the
+        # Cancel button never did anything.
+        resp = httpx.put(
             f"{API_URL}/communications/{comm_id}/cancel",
             timeout=15.0,
         )
@@ -425,12 +477,12 @@ def generate_communication_email(payload):
 
 def send_communication_email(payload):
     try:
-        resp = httpx.post(f"{API_URL}/communications/send", json=payload, timeout=10.0)
+        resp = httpx.post(f"{API_URL}/communications/send", json=payload, timeout=SEND_TIMEOUT_SECONDS)
         if resp.status_code == 200:
             clear_candidates_cache()
             clear_interviews_cache()
             return resp.json()
-        return None
+        return _send_failure_payload(resp, "Email service failed to send the message.")
     except Exception as e:
         logger.error(f"Error sending communication email: {e}")
         return None
@@ -440,12 +492,12 @@ def send_communication_email_with_attachment(payload, uploaded_file):
     try:
         data = {k: str(v) if v is not None else "" for k, v in payload.items()}
         files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
-        resp = httpx.post(f"{API_URL}/communications/send-multipart", data=data, files=files, timeout=30.0)
+        resp = httpx.post(f"{API_URL}/communications/send-multipart", data=data, files=files, timeout=SEND_TIMEOUT_SECONDS)
         if resp.status_code == 200:
             clear_candidates_cache()
             clear_interviews_cache()
             return resp.json()
-        return None
+        return _send_failure_payload(resp, "Email service failed to send the message.")
     except Exception as e:
         logger.error(f"Error sending communication email with attachment: {e}")
         return None
@@ -478,12 +530,14 @@ def send_bulk_communications(communication_ids: list[int], subject: str, body: s
             json=payload,
             timeout=60.0,
         )
-        if resp.status_code == 200:
+        # 207 is the backend's partial success (some sent, some failed): those
+        # emails really did go out, so the caches are stale either way.
+        if resp.status_code in (200, 207):
             clear_candidates_cache()
             clear_interviews_cache()
             return resp.json()
         logger.error(f"Bulk send failed with status {resp.status_code}: {resp.text}")
-        return None
+        return _send_failure_payload(resp, "Email service failed to send the messages.")
     except Exception as e:
         logger.error(f"Error sending bulk communications: {e}")
         return None
@@ -901,7 +955,10 @@ def generate_interview_questions(interview_id, round_type, difficulty_level=None
 
     try:
         payload = {"round_type": round_type, "difficulty_level": difficulty_level, "number_of_questions": number_of_questions, "regenerate": regenerate}
-        resp = httpx.post(f"{API_URL}/interviews/{interview_id}/generate-questions", json=payload, timeout=250.0)
+        # Generation time scales with the number of questions -- ten takes a
+        # little over three minutes locally, so a flat 250s cut the larger
+        # requests off and the page reported a failure for work that finished.
+        resp = httpx.post(f"{API_URL}/interviews/{interview_id}/generate-questions", json=payload, timeout=900.0)
         if resp.status_code == 200:
             return resp.json()
         # Surface a structured error so the caller can show a meaningful message.
@@ -1288,13 +1345,53 @@ def submit_public_application(
             f"Response: {resp.text}"
         )
 
-        return None
+        # Return the reason rather than None. Swallowed, a 422 naming the one
+        # field at fault reached the applicant as "try again later", which no
+        # amount of trying again would fix.
+        return {"error": _application_error_message(resp)}
 
     except Exception as e:
         logger.exception(
             f"Error submitting public application: {e}"
         )
-        return None
+        return {"error": f"Could not reach the server: {e}"}
+
+
+_FIELD_LABELS = {
+    "full_name": "Full Name", "email": "Email Address", "phone": "Phone Number",
+    "location": "Current Location", "linkedin": "LinkedIn URL",
+    "portfolio": "Portfolio URL", "current_title": "Current Job Title",
+    "years_experience": "Years of Experience", "current_company": "Current Company",
+    "github": "GitHub URL", "skills": "Skills", "cover_letter": "Cover Letter",
+    "resume": "Resume",
+}
+
+
+def _application_error_message(resp) -> str:
+    """A readable reason from a failed application POST."""
+    try:
+        detail = resp.json().get("detail")
+    except Exception:
+        detail = None
+
+    if isinstance(detail, str):
+        return detail
+    if isinstance(detail, list):
+        missing, other = [], []
+        for item in detail:
+            loc = [str(part) for part in (item.get("loc") or []) if part != "body"]
+            field = _FIELD_LABELS.get(loc[-1] if loc else "", " → ".join(loc) or "the form")
+            if item.get("type") == "missing":
+                missing.append(field)
+            else:
+                other.append(f"{field}: {item.get('msg', 'invalid')}")
+        parts = []
+        if missing:
+            parts.append("Please fill in " + ", ".join(missing) + ".")
+        parts.extend(other)
+        if parts:
+            return " ".join(parts)
+    return f"The server rejected the application (status {resp.status_code})."
 # --- HR APPLICATIONS API ---
 
 @st.cache_data(ttl=30, show_spinner=False)

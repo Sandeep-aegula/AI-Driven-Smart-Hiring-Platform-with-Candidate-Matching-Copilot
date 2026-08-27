@@ -153,7 +153,11 @@ class CommunicationBulkDraftRequest(BaseModel):
 
 class CommunicationDraftResponse(BaseModel):
     communication_id: int
-    interview_id: int
+    # A communication does not have to be tied to an interview -- the draft
+    # routes support generic notices (e.g. "Shortlisted") too, and an
+    # interview row can also be deleted out from under an older record. Both
+    # cases send None here, which a bare `int` rejected with a 500.
+    interview_id: int | None = None
     candidate_id: int
     candidate_name: str
     recipient_email: str

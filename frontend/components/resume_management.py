@@ -390,8 +390,15 @@ def _render_candidates_grid():
         st.info("No candidates found.")
         return
         
-    # Sort by match score descending
-    candidates = sorted(candidates, key=lambda x: x.get("match_score", 0), reverse=True)
+    # Newest first. Sorted by match score, a resume parsed a moment ago sank
+    # to the bottom of the list unless it happened to score well -- which is
+    # the opposite of what you want right after uploading one. Falls back to
+    # the id when a record has no timestamp, since ids are assigned in order.
+    candidates = sorted(
+        candidates,
+        key=lambda c: (str(c.get("created_at") or ""), int(c.get("id") or 0)),
+        reverse=True,
+    )
     
     for c in candidates:
         score = c.get("match_score", 0)

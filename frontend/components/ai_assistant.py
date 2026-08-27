@@ -1,5 +1,6 @@
 import streamlit as st
 import base64
+from backend.core.config import settings
 
 def render_ai_assistant() -> None:
     """
@@ -432,7 +433,7 @@ def render_ai_assistant() -> None:
                     const typingRow = addTypingIndicator();
                     
                     try {
-                        const response = await fetch('http://localhost:8010/api/assistant/chat', {
+                        const response = await fetch('__BACKEND_URL__/api/assistant/chat', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({
@@ -490,6 +491,8 @@ def render_ai_assistant() -> None:
     </html>
     """
     
+    html_payload = html_payload.replace("__BACKEND_URL__", settings.backend_url.rstrip("/"))
+
     st.components.v1.html(
         html_payload,
         height=0,

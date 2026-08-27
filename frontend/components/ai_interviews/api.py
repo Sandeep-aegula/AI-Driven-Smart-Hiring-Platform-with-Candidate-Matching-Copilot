@@ -9,8 +9,9 @@ modified). No other existing API client function is touched here.
 from __future__ import annotations
 
 import httpx
+from backend.core.config import settings
 
-API_URL = "http://localhost:8010"
+API_URL = settings.backend_url.rstrip("/")
 
 # AI calls (question generation, transcription, evaluation) can each take up
 # to ~90s on CPU-only Ollama inference -- give them room rather than timing

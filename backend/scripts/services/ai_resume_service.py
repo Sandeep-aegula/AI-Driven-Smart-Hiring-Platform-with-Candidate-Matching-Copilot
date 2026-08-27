@@ -3,11 +3,13 @@ import logging
 import httpx
 from typing import Optional, Dict, Any
 from backend.scripts.services.ollama_semaphore import OLLAMA_SEMAPHORE
+from backend.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
-OLLAMA_MODEL = "gemma3:4b"
+_OLLAMA_BASE = settings.ollama_base_url.rstrip("/")
+OLLAMA_URL = f"{_OLLAMA_BASE}/api/generate"
+OLLAMA_MODEL = settings.ollama_model
 TIMEOUT_SECONDS = 240.0
 
 async def parse_resume_to_json(raw_text: str) -> dict:

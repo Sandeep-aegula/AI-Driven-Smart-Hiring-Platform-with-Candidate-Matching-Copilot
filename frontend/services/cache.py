@@ -12,6 +12,10 @@ Import pattern in pages:
 import os
 import streamlit as st
 
+from backend.core.config import settings
+
+BACKEND_URL = settings.backend_url.rstrip("/")
+
 
 # ---------------------------------------------------------------------------
 # CSS CACHE — loaded from disk once, never again
@@ -169,7 +173,7 @@ def get_jobs_cached(search="", department="All", status="All", sort_by="updated_
     try:
         import httpx
         resp = httpx.get(
-            "http://localhost:8010/jobs",
+            f"{BACKEND_URL}/jobs",
             params={"search": search, "department": department,
                     "status": status, "sort_by": sort_by},
             timeout=5.0
@@ -185,7 +189,7 @@ def get_jobs_cached(search="", department="All", status="All", sort_by="updated_
 #     try:
 #         import httpx
 #         resp = httpx.get(
-#             "http://localhost:8010/candidates",
+#             f"{BACKEND_URL}/candidates",
 #             params={"search": search, "status": status, "skill": skill},
 #             timeout=5.0
 #         )
@@ -212,7 +216,7 @@ def get_candidates_cached(search="", status="All", skill="All", job_id=None):
         if job_id:
             params["job_id"] = job_id
         resp = httpx.get(
-            "http://localhost:8010/candidates",
+            f"{BACKEND_URL}/candidates",
             params=params,
             timeout=5.0
         )
@@ -225,7 +229,7 @@ def get_interviews_cached():
     """Cached interview list. Refreshes every 30 seconds."""
     try:
         import httpx
-        resp = httpx.get("http://localhost:8010/interviews", timeout=5.0)
+        resp = httpx.get(f"{BACKEND_URL}/interviews", timeout=5.0)
         return resp.json() if resp.status_code == 200 else []
     except Exception:
         return []
@@ -236,7 +240,7 @@ def get_employees_cached():
     """Cached employee list. Refreshes every 30 seconds."""
     try:
         import httpx
-        resp = httpx.get("http://localhost:8010/employees", timeout=5.0)
+        resp = httpx.get(f"{BACKEND_URL}/employees", timeout=5.0)
         return resp.json() if resp.status_code == 200 else []
     except Exception:
         return []
@@ -247,7 +251,7 @@ def get_uploads_cached():
     """Cached upload history. Refreshes every 30 seconds."""
     try:
         import httpx
-        resp = httpx.get("http://localhost:8010/resume/history", timeout=5.0)
+        resp = httpx.get(f"{BACKEND_URL}/resume/history", timeout=5.0)
         return resp.json() if resp.status_code == 200 else []
     except Exception:
         return []
@@ -258,7 +262,7 @@ def get_job_cached(job_id):
     """Cached single job retrieval. Refreshes every 30 seconds."""
     try:
         import httpx
-        resp = httpx.get(f"http://localhost:8010/jobs/{job_id}", timeout=5.0)
+        resp = httpx.get(f"{BACKEND_URL}/jobs/{job_id}", timeout=5.0)
         return resp.json() if resp.status_code == 200 else None
     except Exception:
         return None
@@ -269,7 +273,7 @@ def get_candidate_cached(candidate_id):
     """Cached single candidate retrieval. Refreshes every 30 seconds."""
     try:
         import httpx
-        resp = httpx.get(f"http://localhost:8010/candidates/{candidate_id}", timeout=5.0)
+        resp = httpx.get(f"{BACKEND_URL}/candidates/{candidate_id}", timeout=5.0)
         return resp.json() if resp.status_code == 200 else None
     except Exception:
         return None
@@ -280,7 +284,7 @@ def get_employee_cached(employee_id):
     """Cached single employee retrieval. Refreshes every 30 seconds."""
     try:
         import httpx
-        resp = httpx.get(f"http://localhost:8010/employees/{employee_id}", timeout=5.0)
+        resp = httpx.get(f"{BACKEND_URL}/employees/{employee_id}", timeout=5.0)
         return resp.json() if resp.status_code == 200 else None
     except Exception:
         return None
@@ -292,7 +296,7 @@ def cached_screen(candidate_id: str, job_id: str):
     try:
         import httpx
         resp = httpx.get(
-            "http://localhost:8010/ai-screening",
+            f"{BACKEND_URL}/ai-screening",
             params={"candidate_id": candidate_id, "job_id": job_id},
             timeout=250.0,
         )
@@ -307,7 +311,7 @@ def get_public_jobs(search="", department="All", location="All", employment_type
     try:
         import httpx
         resp = httpx.get(
-            "http://localhost:8010/public/jobs",
+            f"{BACKEND_URL}/public/jobs",
             params={"search": search, "department": department, "location": location, "employment_type": employment_type},
             timeout=10.0,
         )

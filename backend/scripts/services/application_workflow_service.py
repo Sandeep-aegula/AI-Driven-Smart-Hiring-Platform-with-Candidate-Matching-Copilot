@@ -406,6 +406,12 @@ async def process_application_pipeline(application_id: int) -> None:
                 )
                 session.add(score)
                 application.match_score = score.job_match_score
+                # The Candidates table reads the candidate's own match_score,
+                # not the application's, so scoring the application alone left
+                # every careers-page applicant showing 0. A candidate can apply
+                # to several roles, so this carries their best fit so far --
+                # which is what the existing candidate rows already hold.
+                candidate.match_score = max(int(candidate.match_score or 0), int(score.job_match_score or 0))
                 application.ai_summary = eval_result.get("resume_summary", eval_result.get("reason", ""))
                 application.status = ApplicationWorkflowStatus.parsed.value
             except Exception as exc:

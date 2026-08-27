@@ -22,6 +22,142 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _normalize_skills(values) -> set[str]:
+    """Lower-cased, de-duplicated skill names with the empties dropped."""
+    normalized: set[str] = set()
+    for value in values or []:
+        if not value:
+            continue
+        text = str(value).strip().lower()
+        if text:
+            normalized.add(text)
+    return normalized
+
+
+def _candidate_skill_set(candidate: Candidate) -> set[str]:
+    names = [skill.name for skill in (candidate.skills or [])]
+    for resume in (candidate.resumes or []):
+        names.extend(resume.skills or [])
+    return _normalize_skills(names)
+
+
+def _job_skill_set(job: Job | None) -> set[str]:
+    if job is None:
+        return set()
+    names = list(job.required_skills or []) + list(job.technical_skills or []) + list(job.preferred_skills or [])
+    names.extend(skill.name for skill in (job.skills or []))
+    return _normalize_skills(names)
+
+
+def _skills_overlap_percent(candidate_skills: set[str], job_skills: set[str]) -> int:
+    """Share of a job's skills the candidate covers, as a 0-100 percentage.
+
+    Substring matching is allowed only for names of 3+ characters so short
+    entries like "C" or "R" cannot accidentally match half the list.
+    """
+    if not candidate_skills or not job_skills:
+        return 0
+    matched = 0
+    for wanted in job_skills:
+        for owned in candidate_skills:
+            if owned == wanted or (len(wanted) >= 3 and len(owned) >= 3 and (wanted in owned or owned in wanted)):
+                matched += 1
+                break
+    return int(round(matched / len(job_skills) * 100))
+
+
+def _hire_recommendation(match_score: int) -> str:
+    """The recruiter-facing verdict for a score, so the Candidates table and
+    the profile header never derive it differently."""
+    if match_score >= 85:
+        return "Strong Hire"
+    if match_score >= 70:
+        return "Hire"
+    if match_score >= 50:
+        return "Hold"
+    return "Reject"
+
+
+def _resume_details(candidate: Candidate) -> dict:
+    """Resume-derived lists for the profile: skills, education, experience,
+    projects and certifications. The Candidate row itself carries none of
+    these, so a profile built from it alone renders every panel empty."""
+    resumes = sorted(candidate.resumes or [], key=lambda r: r.id)
+    latest = resumes[-1] if resumes else None
+    parsed = (latest.parsed_json if latest and isinstance(latest.parsed_json, dict) else {}) or {}
+
+    def pick(field):
+        value = getattr(latest, field, None) if latest else None
+        if not value:
+            value = parsed.get(field)
+        return value if isinstance(value, list) else ([value] if value else [])
+
+    skills = [s.name for s in (candidate.skills or [])] or pick("skills")
+    return {
+        "skills": skills,
+        "education": pick("education"),
+        "experience": pick("experience"),
+        "projects": pick("projects"),
+        "certifications": pick("certifications"),
+        "resume_summary": parsed.get("resume_summary") or candidate.summary,
+        "skill_match_breakdown": parsed.get("skill_match_breakdown") or {},
+    }
+
+
+def _resolve_match_score(
+    candidate: Candidate,
+    application: Application | None,
+    ats_score: int,
+    job_skill_sets: list[set[str]],
+) -> int:
+    """The best match score this candidate actually has evidence for.
+
+    Scores live in three places that are populated by different flows, and
+    any of them can be missing: the scored application (ApplicationScore),
+    the application itself, and the candidate row. Falling straight through
+    to candidate.match_score -- what the Candidates tab used to display --
+    showed 0% for anyone whose score only ever landed on their application,
+    and for resume-only candidates who were never scored at all. Take the
+    first score that exists, and derive one from skills overlap when none
+    do; only a candidate with no skills on file at all resolves to 0.
+    """
+    if ats_score:
+        return int(ats_score)
+    if application is not None and application.match_score:
+        return int(application.match_score)
+    if candidate.match_score:
+        return int(candidate.match_score)
+
+    candidate_skills = _candidate_skill_set(candidate)
+    if not candidate_skills:
+        return 0
+    return max((_skills_overlap_percent(candidate_skills, js) for js in job_skill_sets), default=0)
+
+
+def _pick_application(candidate: Candidate, job_id: int | None) -> Application | None:
+    """The application this listing row is about: the one for the filtered
+    job, otherwise the most recent one (not applications[0], which is
+    whichever row the DB happened to return first -- usually the oldest and
+    least relevant)."""
+    applications = candidate.applications or []
+    if not applications:
+        return None
+    if job_id:
+        for application in applications:
+            if application.job_id == job_id:
+                return application
+        return None
+    return max(applications, key=lambda a: (a.updated_at or a.created_at or datetime.min, a.id))
+
+
+def _application_ats_score(application: Application | None) -> int:
+    if application is None or not application.scores:
+        return 0
+    return max((score.ats_score or 0) for score in application.scores)
+
+
+
+
 @router.get("")
 async def get_candidates(
     search: str = "",
@@ -234,42 +370,29 @@ async def get_candidates(
                 role_count_result = await session.execute(role_count_stmt)
                 role_candidate_count = role_count_result.scalar() or 0
 
+        # Skills for every job, used only as the last-resort source for a
+        # match score when a candidate has no scored application at all.
+        jobs_result = await session.execute(select(Job))
+        job_skill_sets = [_job_skill_set(job) for job in jobs_result.scalars().all()]
+
         # Convert to dict and add ATS scores
         items = []
         for c in candidates_list:
-            # Get ATS score from application for this job
-            ats_score = 0
-            application_status = "Applied"
-            application_id = None
-
-            if job_id:
-                for app in c.applications:
-                    if app.job_id == job_id:
-                        application_id = app.id
-                        application_status = app.status
-                        for score in app.scores:
-                            ats_score = score.ats_score
-                            break
-                        break
-            else:
-                # Use first application's score
-                if c.applications:
-                    app = c.applications[0]
-                    application_id = app.id
-                    application_status = app.status
-                    for score in app.scores:
-                        ats_score = score.ats_score
-                        break
+            application = _pick_application(c, job_id)
+            ats_score = _application_ats_score(application)
+            application_id = application.id if application else None
+            application_status = application.status if application else "Applied"
+            match_score = _resolve_match_score(c, application, ats_score, job_skill_sets)
 
             # Apply min_match_score filter
-            if min_match_score > 0 and ats_score < min_match_score:
+            if min_match_score > 0 and match_score < min_match_score:
                 continue
 
             items.append({
                 "id": c.id,
                 "application_id": application_id,
-                "job_id": job_id if job_id is not None else (c.applications[0].job_id if c.applications else None),
-                "job_title": selected_job_title if job_id is not None else (c.applications[0].job.title if c.applications and c.applications[0].job else ""),
+                "job_id": job_id if job_id is not None else (application.job_id if application else None),
+                "job_title": selected_job_title if job_id is not None else (application.job.title if application and application.job else ""),
                 "name": c.name,
                 "email": c.email,
                 "phone": c.phone,
@@ -280,7 +403,8 @@ async def get_candidates(
                 "status": application_status,
                 "candidate_status": c.status,
                 "ats_score": ats_score,
-                "match_score": c.match_score,
+                "match_score": match_score,
+                "hire_recommendation": _hire_recommendation(match_score),
                 "summary": c.summary,
                 "linkedin": c.linkedin,
                 "github": c.github,
@@ -365,6 +489,17 @@ async def get_candidate_by_id(candidate_id: int) -> dict:
                 "resume": resume_data,
             })
 
+        # Resolve the same way the listing does so the profile header and the
+        # Candidates table never disagree about a candidate's match score.
+        jobs_result = await session.execute(select(Job))
+        job_skill_sets = [_job_skill_set(job) for job in jobs_result.scalars().all()]
+        picked = _pick_application(candidate, None)
+        resolved_match_score = _resolve_match_score(
+            candidate, picked, _application_ats_score(picked), job_skill_sets
+        )
+
+        resume_details = _resume_details(candidate)
+
         return {
             "id": candidate.id,
             "name": candidate.name,
@@ -375,8 +510,11 @@ async def get_candidate_by_id(candidate_id: int) -> dict:
             "years_experience": candidate.years_experience,
             "location": candidate.location,
             "status": candidate.status,
-            "match_score": candidate.match_score,
+            "match_score": resolved_match_score,
+            "hire_recommendation": _hire_recommendation(resolved_match_score),
             "summary": candidate.summary,
+            "tags": candidate.tags or [],
+            **resume_details,
             "linkedin": candidate.linkedin,
             "github": candidate.github,
             "portfolio": candidate.portfolio,

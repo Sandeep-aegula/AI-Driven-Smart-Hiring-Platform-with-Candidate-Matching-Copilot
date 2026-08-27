@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import streamlit as st
+
 from frontend.components import api_client
 from frontend.services.cache import get_candidates_cached, get_jobs_cached
 from frontend.components.file_uploader import file_uploader_simple
@@ -30,6 +31,22 @@ def fetch_communications_history(page: int = 1, page_size: int = 25, status: str
     except Exception as e:
         st.error(f"Error fetching history: {e}")
         return {"items": [], "total": 0}
+
+
+def _send_succeeded(result: dict | None) -> bool:
+    """Did this send actually go out?
+
+    The two send endpoints answer in different shapes: /communications/send
+    is typed as an EmailRecord, which has no "success" field at all and
+    reports the outcome in "status", while the interview-draft and failure
+    responses carry an explicit "success" flag. Checking only for "success"
+    made every successful compose-and-send show the generic failure error.
+    """
+    if not result:
+        return False
+    if "success" in result:
+        return bool(result.get("success"))
+    return str(result.get("status", "")).lower() == "sent"
 
 
 def _display_send_result(result: dict | None) -> bool:
@@ -170,7 +187,7 @@ def _render_pending_queue():
                 with action_cols[4]:
                     if st.button("Send", key=f"send_{comm_id}", width="stretch"):
                         result = api_client.send_interview_draft(comm_id)
-                        if result and result.get("success"):
+                        if _send_succeeded(result):
                             st.success(result.get("message") or "Interview invitation sent successfully.")
                             st.session_state.pop(f"comm_preview_{comm_id}", None)
                             st.session_state.pop(f"comm_edit_{comm_id}", None)
@@ -320,8 +337,6 @@ def _render_compose():
     sender_name = identity.get("hr_name") or "HR Recruitment Team"
     if sender_email:
         st.caption(f"Sending as {sender_name} <{sender_email}> — candidates reply to this address.")
-    else:
-        st.warning("No signed-in HR email found. Sign in again so the email is sent from your account.")
 
     if st.button("Generate Draft"):
         if not candidate_id or not job_id:
@@ -397,7 +412,7 @@ def _render_compose():
                         res = api_client.send_communication_email_with_attachment(payload, uploaded_file)
                     else:
                         res = api_client.send_communication_email(payload)
-                    if res and res.get("success"):
+                    if _send_succeeded(res):
                         st.success("Email sent and recorded.")
                         st.session_state["comm_draft"] = None
                         api_client.clear_candidates_cache()

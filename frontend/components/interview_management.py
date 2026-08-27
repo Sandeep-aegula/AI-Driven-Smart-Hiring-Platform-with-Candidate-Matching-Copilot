@@ -27,7 +27,7 @@ def _render_list_view():
     with col1:
         status_filter = st.selectbox("Status", ["All", "Scheduled", "Feedback Logged", "Completed", "Cancelled"])
     with col2:
-        round_filter = st.selectbox("Round", ["All", "HR Screen", "Technical", "Coding", "Behavioral", "System Design", "Managerial"])
+        round_filter = st.selectbox("Round", ["All", "HR Screen", "Technical", "Coding", "Behavioral", "System Design", "Managerial", "AI Interview"])
     with col3:
         st.write("")
         st.write("")
@@ -277,7 +277,10 @@ def _render_detail_view():
             with st.spinner("AI is generating questions..."):
                 response = api_client.generate_interview_questions(iv_id, round_type, diff, int(num_q))
                 if response and response.get("questions"):
-                    st.session_state[f"iv_questions_{iv_id}"] = response["questions"]
+                    # Keyed by the configuration it was generated for. Keyed by
+                    # interview alone, changing the round or the count still
+                    # showed the previous set, so the count looked ignored.
+                    st.session_state[f"iv_questions_{iv_id}|{question_cache_key}"] = response["questions"]
                     st.success("Questions Generated!")
                     api_client.clear_interviews_cache()
                 elif response and response.get("error"):
@@ -285,7 +288,8 @@ def _render_detail_view():
                 else:
                     st.error("Failed to generate questions. Please try again.")
 
-        qs_cached = st.session_state.get(f"iv_questions_{iv_id}") or iv.get("generated_question_sets", {}).get(question_cache_key, [])
+        qs_cached = (st.session_state.get(f"iv_questions_{iv_id}|{question_cache_key}")
+                     or iv.get("generated_question_sets", {}).get(question_cache_key, []))
         if qs_cached:
             st.markdown("### Generated Questions")
             for i, q in enumerate(qs_cached):

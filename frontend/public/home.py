@@ -110,10 +110,18 @@ def _render_login_screen():
             password = st.text_input("Password", type="password", placeholder="password123")
             submit = st.form_submit_button("Log In", width="stretch")
             if submit:
+                from frontend.components import api_client
                 from frontend.components.api_client import login_user
                 token = login_user(email, password)
                 if token:
                     st.session_state.token = token
+                    # The signed-in address is the sender on every candidate
+                    # email, so record it here as the other login screens do.
+                    st.session_state.hr_email = email
+                    profile = api_client.get_current_hr_user()
+                    st.session_state.hr_name = (
+                        (profile or {}).get("name") or "HR Recruitment Team"
+                    )
                     st.session_state.show_login = False
                     st.rerun()
                 else:

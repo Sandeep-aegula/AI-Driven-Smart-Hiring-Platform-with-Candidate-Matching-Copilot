@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from difflib import SequenceMatcher
 
 import httpx
@@ -31,13 +32,55 @@ OLLAMA_GENERATE_URL = f"{settings.ollama_base_url.rstrip('/')}/api/generate"
 TIMEOUT_SECONDS = 120.0
 
 
-async def _ollama_generate(prompt: str, system: str, retries: int = 1) -> str:
+# Scores must come back as integers in range. Left as free-form JSON, a small
+# model copies whatever numbers the example in the prompt shows.
+_SCORE_FIELDS = ("relevance", "correctness", "job_relevance", "skill_demonstration", "completeness")
+_SCORE_PROPERTIES = {f: {"type": "integer", "minimum": 0, "maximum": 10} for f in _SCORE_FIELDS}
+
+EVALUATION_SCHEMA = {
+    "type": "object",
+    "properties": {**_SCORE_PROPERTIES, "notes": {"type": "string"}},
+    "required": list(_SCORE_FIELDS),
+}
+
+COMBINED_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "evaluation": EVALUATION_SCHEMA,
+        "next_question": {"type": "string"},
+    },
+    "required": ["evaluation", "next_question"],
+}
+
+# No worked example of the scores, deliberately. A 1B model copies whatever
+# numbers it is shown -- the original all-zeros skeleton produced an all-zeros
+# verdict for every candidate, and a filled-in example just moved the problem
+# to those numbers instead. The schema passed to Ollama already pins the shape
+# (five integers 0-10 plus notes), so the prompt describes the fields and
+# shows no marks at all.
+_EXAMPLE_SCORES = (
+    '{"relevance": <integer 0-10>, "correctness": <integer 0-10>, '
+    '"job_relevance": <integer 0-10>, "skill_demonstration": <integer 0-10>, '
+    '"completeness": <integer 0-10>, "notes": "one short internal note"}'
+)
+
+_SCORING_RULES = """SCORING RULES (follow these exactly):
+- 0-3 = the candidate said nothing usable. 4-6 = an average answer. 7-10 = a strong, specific answer.
+- Score 0-2 on EVERY field if the candidate says they do not know, changes the subject, or gives no detail at all.
+- Score 3-5 if the answer is on topic but generic -- no tools, no numbers, no example of their own work.
+- Score 7-10 only when the answer names concrete tools, systems, numbers or outcomes the candidate handled themselves.
+- Judge the answer only. A strong resume does not raise the marks for a weak answer.
+- Score every field independently, and use the whole 0-10 range.
+- The numbers in the example below only show the format. Do NOT copy them; give the marks this answer actually earns."""
+
+
+async def _ollama_generate(prompt: str, system: str, retries: int = 1, schema: dict | None = None) -> str:
     payload = {
         "model": settings.ollama_model,
         "prompt": prompt,
         "system": system,
         "stream": False,
-        "format": "json",
+        "format": schema if schema else "json",
         # num_predict bounds worst-case generation length (a runaway response
         # is a big chunk of the "some questions take way longer" variance on
         # local CPU inference). keep_alive keeps the model resident between
@@ -95,13 +138,33 @@ def _candidate_context(candidate: dict, resume: dict | None) -> str:
     return resume_text[:4000]
 
 
-def _avg_score(evaluation: dict | None) -> float | None:
+def _is_substantive(answer_transcript: str) -> bool:
+    """Enough of an answer that scoring it zero across the board is implausible."""
+    return len((answer_transcript or "").split()) >= 8
+
+
+def _is_flat_zero(evaluation: dict | None) -> bool:
+    """Every score present and every one of them zero."""
     if not evaluation:
+        return False
+    values = [evaluation.get(field) for field in _SCORE_FIELDS]
+    numeric = [v for v in values if isinstance(v, (int, float))]
+    return len(numeric) == len(_SCORE_FIELDS) and all(v == 0 for v in numeric)
+
+
+def _unscored(note: str) -> dict:
+    """An evaluation that failed, marked so it is not counted as a real zero.
+
+    Returning zeros here used to be indistinguishable from a genuinely bad
+    answer, so an evaluator outage quietly failed the candidate.
+    """
+    return {"unscored": True, "notes": note}
+
+
+def _avg_score(evaluation: dict | None) -> float | None:
+    if not evaluation or evaluation.get("unscored"):
         return None
-    scores = [
-        evaluation.get(k) for k in
-        ("relevance", "correctness", "job_relevance", "skill_demonstration", "completeness")
-    ]
+    scores = [evaluation.get(k) for k in _SCORE_FIELDS]
     scores = [s for s in scores if isinstance(s, (int, float))]
     return sum(scores) / len(scores) if scores else None
 
@@ -132,6 +195,27 @@ def _difficulty_guidance(running_avg: float | None) -> str:
 # never asked the same question twice in one interview, even in the worst
 # case. Kept well above any realistic target_question_count so there's
 # always an unused one left.
+# Given the same job, resume and history every turn, a small model re-derives
+# the same "best" question and gets rejected as a duplicate until the fallback
+# list takes over -- which is how a job-specific interview turned into generic
+# behavioural questions. Naming a different area each turn gives it a fresh
+# anchor instead of the same one.
+_TOPIC_ROTATION = (
+    "a core technical skill this job requires, and how the candidate has applied it",
+    "the tools, systems or stack named in their resume, and how deeply they used them",
+    "a concrete problem from this role's day-to-day work and how they would approach it",
+    "how they check their own work is correct, and what they do when it is not",
+    "working with other people: handovers, disagreements, or explaining their work to non-experts",
+    "a decision they made under time pressure or with incomplete information",
+    "something on their resume that does not obviously match this job description",
+    "how they would spend their first month in this role",
+)
+
+
+def _topic_for_turn(turn_index: int) -> str:
+    return _TOPIC_ROTATION[turn_index % len(_TOPIC_ROTATION)]
+
+
 _FALLBACK_QUESTIONS = [
     "Tell me about a challenging project you worked on and how you handled it.",
     "What do you consider your key strengths for this role?",
@@ -169,7 +253,57 @@ def _is_duplicate_question(candidate_q: str, asked: list[str]) -> bool:
             return True
         if SequenceMatcher(None, norm_candidate, norm_prior).ratio() >= 0.85:
             return True
+        # Character similarity misses a reworded repeat: "describe a time you
+        # used SQL for reporting" and "tell me about a time you used SQL to
+        # solve a data problem" share almost every content word but only
+        # about half their characters in order. Compare the words instead.
+        if _looks_like_same_question(norm_candidate, norm_prior):
+            return True
     return False
+
+
+# Question scaffolding carries no topic, so it must not count towards two
+# questions looking alike.
+_QUESTION_STOPWORDS = frozenset({
+    "a", "an", "the", "and", "or", "but", "if", "of", "to", "in", "on", "for", "with",
+    "at", "by", "from", "up", "about", "into", "over", "after", "is", "are", "was",
+    "were", "be", "been", "being", "do", "does", "did", "have", "has", "had", "can",
+    "could", "would", "should", "will", "shall", "may", "might", "must", "you", "your",
+    "yours", "me", "my", "we", "our", "us", "it", "its", "this", "that", "these",
+    "those", "what", "which", "who", "whom", "how", "when", "where", "why", "tell",
+    "describe", "explain", "walk", "give", "share", "talk", "time", "example",
+    "experience", "please", "any", "some", "more", "most", "one", "using", "used",
+    "use", "there", "their", "them", "so", "as", "than", "then", "also", "just",
+})
+
+
+def _content_words(text: str) -> set[str]:
+    # Punctuation stays attached after _normalize_question, so "swiggy?" and
+    # "swiggy" would otherwise count as different topics.
+    words = (re.sub(r"[^a-z0-9+#]", "", w) for w in text.split())
+    return {w for w in words if len(w) > 2 and w not in _QUESTION_STOPWORDS}
+
+
+def _looks_like_same_question(first: str, second: str) -> bool:
+    """True when two questions are about the same thing in different words.
+
+    Two measures, because they miss different repeats. Jaccard catches a
+    straight reword. Containment catches the case where one question is the
+    other plus extra words -- "which tools do you use for data analysis" sits
+    entirely inside "what tools did you primarily use for data analysis at
+    Swiggy", which shares only about half its characters in order and so slips
+    past the sequence check.
+    """
+    a, b = _content_words(first), _content_words(second)
+    if not a or not b:
+        return False
+    smaller = min(len(a), len(b))
+    shared = len(a & b)
+    if shared / len(a | b) >= 0.55:
+        return True
+    # Guarded on size: with one or two topic words, containment trips on
+    # anything that happens to mention the same noun.
+    return smaller >= 3 and shared / smaller >= 0.5
 
 
 async def evaluate_and_generate_next(
@@ -226,14 +360,18 @@ Questions already asked (never repeat one of these, including the one just asked
 
 TASK 1: Rate the candidate's answer above internally on a 0-10 scale for each of: relevance, correctness, job_relevance, skill_demonstration, completeness.
 
+{_SCORING_RULES}
+
 TASK 2: Generate ONE new interview question that continues the interview. Rules:
+- THIS QUESTION MUST BE ABOUT: {_topic_for_turn(len(qa_history) + 1)}
 {difficulty_guidance}
 - Specific to this job description and/or this candidate's resume.
 - Short and direct (one sentence), quick to answer out loud.
 - Do not repeat a question already asked, and do not just reword one of them.
+- Move to a different area of the job or the resume from the question just asked.
 {extra_note}
-Respond ONLY with strict JSON:
-{{"evaluation": {{"relevance": 0, "correctness": 0, "job_relevance": 0, "skill_demonstration": 0, "completeness": 0, "notes": "one short internal note"}}, "next_question": "..."}}
+Respond ONLY with strict JSON in this shape:
+{{"evaluation": {_EXAMPLE_SCORES}, "next_question": "..."}}
 """
 
     last_evaluation: dict = {}
@@ -250,9 +388,15 @@ Respond ONLY with strict JSON:
             # this call sits behind OLLAMA_SEMAPHORE now, where a queued-up
             # request already eats into the timeout budget before it even
             # starts generating.
-            raw = await _ollama_generate(_build_prompt(extra_note), system="You are a concise technical interviewer and a strict but fair evaluator. Output valid JSON only.", retries=0)
+            raw = await _ollama_generate(_build_prompt(extra_note), system="You are a concise technical interviewer and a strict but fair evaluator. Output valid JSON only.", retries=0, schema=COMBINED_SCHEMA)
             data = _parse_json(raw)
             evaluation = data.get("evaluation") or {}
+            if _is_flat_zero(evaluation) and _is_substantive(answer_transcript):
+                # Scored here rather than left at zero: this call has a next
+                # question to produce too, so re-running the whole thing just
+                # to re-mark the answer would double the candidate's wait.
+                logger.warning("AI Interview: flat-zero evaluation alongside next question; re-scoring separately.")
+                evaluation = await evaluate_answer(job, candidate, resume, question, answer_transcript)
             next_question = (data.get("next_question") or "").strip()
             if not next_question:
                 raise ValueError("empty next_question")
@@ -348,15 +492,38 @@ Rate this answer internally on a 0-10 scale for each of:
 - skill_demonstration
 - completeness
 
-Respond ONLY with strict JSON:
-{{"relevance": 0, "correctness": 0, "job_relevance": 0, "skill_demonstration": 0, "completeness": 0, "notes": "one short internal note"}}
+{_SCORING_RULES}
+
+Respond ONLY with strict JSON in this shape:
+{_EXAMPLE_SCORES}
 """
+    system = "You are a strict but fair technical interview evaluator. Output valid JSON only."
     try:
-        raw = await _ollama_generate(prompt, system="You are a strict but fair technical interview evaluator. Output valid JSON only.")
-        return _parse_json(raw)
+        raw = await _ollama_generate(prompt, system=system, schema=EVALUATION_SCHEMA)
+        evaluation = _parse_json(raw)
     except Exception:
         logger.exception("AI Interview: answer evaluation failed")
-        return {"relevance": 0, "correctness": 0, "job_relevance": 0, "skill_demonstration": 0, "completeness": 0, "notes": "Evaluation failed."}
+        return _unscored("Evaluation failed.")
+
+    # A substantive answer that scores a flat zero everywhere is the model
+    # echoing the example rather than a real verdict, so give it one more go
+    # before letting a zero stand against the candidate.
+    if _is_flat_zero(evaluation) and _is_substantive(answer_transcript):
+        logger.warning("AI Interview: flat-zero evaluation for a substantive answer; re-scoring once.")
+        try:
+            raw = await _ollama_generate(
+                prompt + "\nYour previous attempt scored every field 0. That is only correct if "
+                         "the answer was empty or nonsense. Re-read the answer and score it honestly.",
+                system=system, schema=EVALUATION_SCHEMA, retries=0,
+            )
+            retry_evaluation = _parse_json(raw)
+            if not _is_flat_zero(retry_evaluation):
+                return retry_evaluation
+        except Exception:
+            logger.exception("AI Interview: re-scoring attempt failed")
+        return _unscored("Evaluator returned no usable scores.")
+
+    return evaluation
 
 
 async def final_decision(job: dict, candidate: dict, qa_history: list[dict]) -> dict:
@@ -400,13 +567,16 @@ Respond ONLY with strict JSON: {{"result": "PASS", "summary": "one short interna
 
 
 def _fallback_result(qa_history: list[dict]) -> str:
+    """PASS/FAIL from the average score, ignoring answers that never scored.
+
+    Answers whose evaluation failed are skipped rather than counted as zero:
+    a broken evaluator should not read as a bad interview.
+    """
     if not qa_history:
         return "FAIL"
-    totals = []
-    for qa in qa_history:
-        ev = qa.get("evaluation") or {}
-        scores = [ev.get(k, 0) for k in ("relevance", "correctness", "job_relevance", "skill_demonstration", "completeness")]
-        if scores:
-            totals.append(sum(scores) / len(scores))
-    avg = sum(totals) / len(totals) if totals else 0
-    return "PASS" if avg >= 6 else "FAIL"
+    totals = [avg for avg in (_avg_score(qa.get("evaluation")) for qa in qa_history)
+              if avg is not None]
+    if not totals:
+        logger.error("AI Interview: no answer could be scored; decision is not based on marks.")
+        return "FAIL"
+    return "PASS" if sum(totals) / len(totals) >= 6 else "FAIL"

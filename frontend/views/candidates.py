@@ -15,6 +15,7 @@ from frontend.components import api_client
 from frontend.services.cache import get_candidates_cached
 from frontend.services.app_state import AppState
 from frontend.components.page_utils import setup_page, render_sidebar_footer
+from backend.core.config import settings
 
 # Page Config
 st.set_page_config(
@@ -39,12 +40,19 @@ if "ranked_candidates" not in st.session_state:
 # HELPERS
 # ══════════════════════════════════════════════════════════════════════════════
 
-def call_ollama(prompt: str, model: str = "gemma3:4b") -> str:
-    """Call Ollama API directly and return text."""
+def call_ollama(prompt: str, model: str | None = None) -> str:
+    """Call Ollama API directly and return text.
+
+    Model and host come from .env (OLLAMA_MODEL / OLLAMA_URL) via settings.
+    """
     try:
         r = httpx.post(
-            "http://localhost:11434/api/generate",
-            json={"model": model, "prompt": prompt, "stream": False},
+            f"{settings.ollama_base_url.rstrip('/')}/api/generate",
+            json={
+                "model": model or settings.ollama_model,
+                "prompt": prompt,
+                "stream": False,
+            },
             timeout=250.0
         )
         if r.status_code == 200:
