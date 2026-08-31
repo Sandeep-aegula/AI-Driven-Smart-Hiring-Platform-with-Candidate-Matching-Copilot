@@ -10,6 +10,7 @@ from typing import Any
 
 from backend.ai.ollama_client import OllamaClient
 from backend.scripts.services.emailer import send_recruiter_decision_email
+from backend.scripts.services.email_identity import usable_email_or_blank
 from backend.schemas.entities import (
     ApplicationCreate,
     CandidateCreate,
@@ -693,9 +694,12 @@ def _skill_objects(session: Any, skill_names: list[str]) -> list[dict]:
 def upsert_candidate_from_resume(session: Any, parsed: ResumeParseResponse, default_title: str = "") -> dict:
     storage = load_storage()
     candidates = storage.get("candidates", [])
-    email = parsed.email or f"{re.sub(r'[^a-z0-9]+', '.', parsed.name.lower()).strip('.') or 'candidate'}@example.com"
-    
-    candidate = next((c for c in candidates if c["email"] == email), None)
+    email = usable_email_or_blank(parsed.email)
+
+    # Only an address can identify an existing candidate. With no usable
+    # email every such candidate would share the "" key and collapse onto
+    # one record, so a candidate without one is always a new row.
+    candidate = next((c for c in candidates if email and c["email"] == email), None)
     skills_objs = _skill_objects(None, parsed.skills)
     
     if not candidate:

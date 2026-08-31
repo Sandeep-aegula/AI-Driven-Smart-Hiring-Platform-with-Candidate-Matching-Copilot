@@ -23,7 +23,7 @@ RAW TEXT:
 Respond ONLY with valid JSON exactly matching this structure:
 {{
     "name": "Full Name",
-    "email": "email@example.com",
+    "email": "Email address exactly as written in the resume",
     "phone": "Phone number",
     "github": "Github link or username",
     "linkedin": "Linkedin link or username",

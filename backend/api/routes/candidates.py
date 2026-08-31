@@ -709,11 +709,22 @@ async def send_candidate_email(
     # Actually send the email via SMTP (with Sent folder support)
     identity = identity.merged_with(payload.hr_email, payload.hr_name)
     email_sent = False
+    error_message = ""
     recipient_email = candidate.get("email", "").strip()
     body = ensure_signature(payload.body, identity.email, identity.name)
-    if recipient_email:
+    if not recipient_email:
+        error_message = (
+            "This candidate has no email address on file, so nothing could be sent. "
+            "Add one on their profile and try again."
+        )
+        logger.warning("Email not sent: candidate %s has no address on file.", candidate_id)
+    else:
         try:
-            email_sent = send_custom_email(
+            # send_custom_email returns a RESULT DICT, not a bool. Assigning it
+            # straight to email_sent made the check below always true (a
+            # populated dict is truthy), so a refused send was still recorded
+            # as "Sent" and the failure was invisible in the UI.
+            send_result = send_custom_email(
                 subject=payload.subject,
                 body=body,
                 recipient=recipient_email,
@@ -721,9 +732,14 @@ async def send_candidate_email(
                 sender_name=identity.name,
                 reply_to=identity.email,
             )
+            email_sent = bool(send_result.get("success"))
+            if not email_sent:
+                error_message = send_result.get("error_message", "") or "Email service failed to send the message."
+                logger.warning("Email to %s failed: %s", recipient_email, error_message)
         except Exception as e:
             logger.error(f"Failed to send email to {recipient_email}: {e}")
             email_sent = False
+            error_message = "Email service failed to send the message."
 
     # Save to history regardless
     status = "Sent" if email_sent else "Failed"
@@ -732,6 +748,7 @@ async def send_candidate_email(
         payload.subject,
         body,
         status=status,
+        error_message=error_message,
         email_type=payload.email_type if hasattr(payload, 'email_type') else "",
         draft_saved=False
     )

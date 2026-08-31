@@ -97,12 +97,12 @@ def _render_manual_entry():
                         gen_payload = {**st.session_state.manual_job_payload, "description": "", "status": "Active"}
                         res = api_client.generate_jd(gen_payload)
                         
-                        if res:
+                        if res and not res.get("error"):
                             st.session_state.manual_job_draft = res
                             st.session_state.manual_job_state = "review"
                             st.rerun()
                         else:
-                            st.error("Failed to generate JD. Please ensure backend and Ollama are running.")
+                            st.error(f"Failed to generate the job description: {res.get('error') if res else 'no response from the backend'}")
 
     elif st.session_state.manual_job_state == "review":
         st.markdown("#### Review & Edit Generated Job Description")
@@ -138,14 +138,14 @@ def _render_manual_entry():
                         "status": "Active"
                     }
                     res = api_client.create_job(final_payload)
-                    if res:
+                    if res and not res.get("error"):
                         st.success("Job posting created successfully!")
                         invalidate_jobs()
                         st.session_state.manual_job_state = "input"
                         st.session_state.manual_job_payload = {}
                         st.session_state.manual_job_draft = {}
                     else:
-                        st.error("Failed to save job posting.")
+                        st.error(f"Failed to save job posting: {res.get('error') if res else 'no response from the backend'}")
         with c2:
             if st.button("Cancel & Clear", width="stretch", key="manual_cancel_job_btn"):
                 st.session_state.manual_job_state = "input"
@@ -180,7 +180,7 @@ def _render_ai_upload():
                     st.session_state.ai_raw_text = res["raw_text"]
                     st.rerun()
                 else:
-                    st.error("Failed to generate job description. Ensure the backend and Ollama are running.")
+                    st.error(f"Failed to generate the job description: {res.get('error') if res else 'no response from the backend'}")
                     
     if st.session_state.ai_draft_generated and st.session_state.ai_draft_data:
         st.markdown("#### Review & Edit Draft")
@@ -229,7 +229,8 @@ def _render_ai_upload():
                         "qualifications": [s.strip() for s in new_draft["qualifications"].split("\n") if s.strip()],
                         "status": "Active"
                     }
-                    if api_client.create_job(payload):
+                    res = api_client.create_job(payload)
+                    if res and not res.get("error"):
                         st.success("Job posting created successfully!")
                         invalidate_jobs()
                         # Reset form
@@ -237,7 +238,7 @@ def _render_ai_upload():
                         st.session_state.ai_draft_data = None
                         st.session_state.ai_raw_text = None
                     else:
-                        st.error("Failed to save job posting.")
+                        st.error(f"Failed to save job posting: {res.get('error') if res else 'no response from the backend'}")
         with c2:
             if st.button("🪄 Regenerate Draft", width="stretch"):
                 with st.spinner("Regenerating..."):

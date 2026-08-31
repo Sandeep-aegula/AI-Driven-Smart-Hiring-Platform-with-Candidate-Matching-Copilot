@@ -187,13 +187,13 @@ if st.session_state.job_action in ("create", "edit"):
                 payload["preferred_skills"] = []
                 payload["benefits"] = []
                 res = api_client.generate_jd(payload)
-                if res:
+                if res and not res.get("error"):
                     st.session_state.generated_jd_data = res
                     _apply_generated_jd(res)
                     st.success("✅ Job description generated! Review below, then save.")
                     st.rerun()
                 else:
-                    st.error("AI generation failed. Ensure the backend and Ollama are running.")
+                    st.error(f"AI generation failed: {res.get('error') if res else 'no response from the backend'}")
 
     if st.session_state.generated_jd_data:
         st.info("AI content generated — review and edit below before saving.")
@@ -244,11 +244,11 @@ if st.session_state.job_action in ("create", "edit"):
                         st.error("Failed to update job details.")
                 else:
                     res = api_client.create_job(payload)
-                    if res:
+                    if res and not res.get("error"):
                         st.toast("Job opening created successfully!", icon="🎉")
                         go_to_list()
                     else:
-                        st.error("Failed to create job.")
+                        st.error(f"Failed to create job: {res.get('error') if res else 'no response from the backend'}")
     with btn_c2:
         if st.button("✕ Cancel", width="stretch", key="jf_cancel_btn"):
             go_to_list()

@@ -9,6 +9,7 @@ from sqlalchemy import desc, select
 from backend.core.config import settings
 from backend.database.session import get_db_session
 from backend.database.data_store import data_store
+from backend.scripts.services.email_identity import usable_email_or_blank
 from backend.models.entities import ResumeData
 from backend.schemas.entities import CandidateCreate, CandidateRead, BatchUploadStatus, ResumeDraftResponse, ApplicationCreate
 from backend.scripts.services.resume_parser_service import extract_text_from_document
@@ -66,7 +67,10 @@ async def process_single_resume(file: UploadFile, job_id: Optional[int] = None) 
 
     payload = CandidateCreate(
         name=parsed_json.get("name") or Path(file.filename).stem,
-        email=parsed_json.get("email") or f"{uuid.uuid4().hex[:8]}@example.com",
+        # Blank, never invented. A synthesised @example.com address is
+        # permanently undeliverable, so every later email to this candidate
+        # is accepted by SMTP and quietly bounced.
+        email=usable_email_or_blank(parsed_json.get("email")),
         phone=parsed_json.get("phone", ""),
         linkedin=parsed_json.get("linkedin", ""),
         github=parsed_json.get("github", ""),
@@ -249,7 +253,7 @@ async def parse_resume_text(text: str = Form(...), filename: str = Form("pasted_
         # Create candidate
         payload = CandidateCreate(
             name=parsed_json.get("name") or filename,
-            email=parsed_json.get("email") or f"{uuid.uuid4().hex[:8]}@example.com",
+            email=usable_email_or_blank(parsed_json.get("email")),
             phone=parsed_json.get("phone", ""),
             linkedin=parsed_json.get("linkedin", ""),
             github=parsed_json.get("github", ""),

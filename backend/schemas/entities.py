@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from backend.models.entities import OnboardingDocumentStatus, OnboardingStatus
 
@@ -46,6 +46,11 @@ class JobBase(BaseModel):
     experience_required: str = ""
     salary_range: str = ""
 
+# Declared outside the model: Pydantic turns a leading-underscore class
+# attribute into a private-attribute descriptor, not a plain set.
+_JOB_DRAFT_LIST_FIELDS = {"required_skills", "preferred_skills", "responsibilities", "qualifications"}
+
+
 class AIGeneratedJobDraft(BaseModel):
     required_skills: list[str] = Field(default_factory=list)
     preferred_skills: list[str] = Field(default_factory=list)
@@ -54,6 +59,35 @@ class AIGeneratedJobDraft(BaseModel):
     responsibilities: list[str] = Field(default_factory=list)
     qualifications: list[str] = Field(default_factory=list)
     job_description: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _tolerate_model_output(cls, data: Any) -> Any:
+        """Accept the shapes a small local model actually returns.
+
+        The defaults above only apply to keys the model omits. gemma3:1b instead
+        emits the key with a null -- '"education_requirements": null' -- which is
+        validated against `str` and rejected, failing the whole generation with
+        "Ensure the backend and Ollama are running" even though both were.
+
+        Dropping nulls lets the declared default apply, and a string given where
+        a list belongs (or the reverse) is reshaped rather than refused. The
+        recruiter reviews and edits this draft before saving, so a usable draft
+        beats a hard failure.
+        """
+        if not isinstance(data, dict):
+            return data
+
+        cleaned: dict[str, Any] = {}
+        for key, value in data.items():
+            if value is None:
+                continue
+            if key in _JOB_DRAFT_LIST_FIELDS and isinstance(value, str):
+                value = [value] if value.strip() else []
+            elif key not in _JOB_DRAFT_LIST_FIELDS and isinstance(value, list):
+                value = " ".join(str(item) for item in value if item is not None)
+            cleaned[key] = value
+        return cleaned
 
 
 class JobCreate(JobBase):
@@ -180,6 +214,7 @@ class CommunicationSendRequest(BaseModel):
     body: str
     email_type: str
     decision: str
+    job_id: int | None = None
     interview_id: int | None = None
     sender_name: str = ""
     reply_to_email: str = ""
@@ -216,6 +251,10 @@ class EmailRecord(BaseModel):
     sender_name: str = ""
     reply_to_email: str = ""
     draft_saved: bool = False
+    # Why a send failed, surfaced to the UI. Without it the route recorded the
+    # reason on the candidate but Pydantic dropped it from the response, so a
+    # failure reached the user as a bare "Failed" with nothing to act on.
+    error_message: str = ""
 from pydantic import field_validator
 from typing import Literal
 
@@ -300,6 +339,24 @@ class ScreeningResponse(BaseModel):
     overall_match_percent: int
     explanation: str
 
+# An "AI Interview" is a short, fully automated voice screen (a handful of
+# quick questions answered out loud), not a booked panel slot -- it runs in
+# minutes, so it must not inherit the standard one-hour interview duration
+# that every other round defaults to. An estimate of how long the round
+# actually takes (five questions, each spoken, answered and marked) -- it is
+# not enforced, nothing cuts the interview off at this point.
+AI_INTERVIEW_ROUND = "AI Interview"
+AI_INTERVIEW_DURATION_MINS = 6
+DEFAULT_INTERVIEW_DURATION_MINS = 60
+
+
+def default_duration_for_round(round_name: str | None) -> int:
+    """The duration (in minutes) to assume when the caller didn't pick one."""
+    if (round_name or "").strip() == AI_INTERVIEW_ROUND:
+        return AI_INTERVIEW_DURATION_MINS
+    return DEFAULT_INTERVIEW_DURATION_MINS
+
+
 class InterviewCreate(BaseModel):
     candidate_id: int
     job_id: int
@@ -307,7 +364,10 @@ class InterviewCreate(BaseModel):
     date: str
     time: str
     timezone: str = "UTC"
-    duration: int = 60
+    # Left unset by callers that don't offer a duration field, so the default
+    # can depend on the round (see default_duration_for_round) instead of
+    # being a flat 60 that made every AI Interview look like an hour long.
+    duration: int | None = None
     round: str
     instructions: str = ""
     type: str = "Online"
@@ -319,6 +379,11 @@ class InterviewCreate(BaseModel):
     panel_members: list[str] = Field(default_factory=list)
     recruiter_name: str = ""
 
+    @model_validator(mode="after")
+    def _resolve_duration(self):
+        if self.duration is None:
+            self.duration = default_duration_for_round(self.round)
+        return self
 
 
 class InterviewFeedback(BaseModel):

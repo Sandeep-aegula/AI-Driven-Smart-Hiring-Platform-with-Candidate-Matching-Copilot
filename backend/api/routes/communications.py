@@ -25,7 +25,7 @@ from backend.schemas.entities import (
     EmailRecord,
 )
 from backend.api.hr_identity import HRIdentity, get_hr_identity
-from backend.scripts.services.ai_email_service import draft_communication_email
+from backend.scripts.services.ai_email_service import AI_INTERVIEW_ROUND, draft_communication_email
 from backend.scripts.services.email_identity import ensure_signature, signature_lines
 from backend.scripts.services.emailer import send_custom_email
 
@@ -448,6 +448,27 @@ async def get_communications_history(
     }
 
 
+async def _resolve_job(explicit_job_id: int | None, interview_context: dict | None, candidate: dict) -> tuple[int | None, str]:
+    """Which job this email is about.
+
+    The recruiter's explicit choice wins: a candidate can hold several
+    applications, and falling straight through to applications[0] files the
+    email against whichever job happened to be first rather than the one the
+    email was actually written for.
+    """
+    job_id = explicit_job_id
+    if job_id is None and interview_context:
+        job_id = interview_context.get("job_id")
+    if job_id is None:
+        applications = candidate.get("applications") or []
+        if applications:
+            job_id = applications[0].get("job_id")
+    if job_id is None:
+        return None, ""
+    job = await data_store.get_job(job_id)
+    return job_id, job.get("title", "") if job else ""
+
+
 @router.post("/generate")
 async def generate_communication_email(
     payload: CommunicationDraftRequest,
@@ -463,15 +484,24 @@ async def generate_communication_email(
         if not interview or interview.get("candidate_id") != payload.candidate_id:
             raise HTTPException(status_code=404, detail="Interview not found for candidate")
 
-    if not interview and payload.email_type == "Interview Invitation":
-        interviews = await data_store.list_interviews(candidate_id=payload.candidate_id)
+    if not interview and payload.email_type in {"Interview Invitation", "AI Interview Invitation"}:
+        # The AI invitation must land on the AI round specifically -- the most
+        # recent interview of any round would happily produce an invitation to
+        # the wrong stage.
+        round_name = AI_INTERVIEW_ROUND if payload.email_type == "AI Interview Invitation" else "All"
+        interviews = await data_store.list_interviews(candidate_id=payload.candidate_id, round_name=round_name)
         if interviews:
             interview = sorted(interviews, key=lambda iv: iv.get("updated_at", ""), reverse=True)[0]
 
+    # The job the recruiter has on screen wins. It is filled in from the
+    # candidate's own application, so it is the right role even when the
+    # candidate has applied to more than one and apps[0] is not that role.
     job_context = {}
-    if interview:
+    if payload.job_id is not None:
+        job_context = await data_store.get_job(payload.job_id) or {}
+    if not job_context and interview:
         job_context = await data_store.get_job(interview.get("job_id")) or {}
-    else:
+    if not job_context:
         apps = candidate.get("applications", [])
         if apps:
             job_context = await data_store.get_job(apps[0].get("job_id")) or {}
@@ -488,9 +518,13 @@ async def generate_communication_email(
             hr_email=identity.email,
             hr_name=identity.name,
         )
+        # Hand back the interview this draft was resolved against so the send
+        # that follows stamps the same record (invitation status, round name)
+        # instead of falling back to the candidate's first application.
+        resolved_interview_id = interview.get("id") if interview else None
         if isinstance(draft, dict):
-            return draft
-        return {"subject": "", "body": str(draft)}
+            return {**draft, "interview_id": resolved_interview_id}
+        return {"subject": "", "body": str(draft), "interview_id": resolved_interview_id}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -870,18 +904,7 @@ async def send_communication_email(
     if payload.interview_id is not None:
         interview_context = await data_store.get_interview(payload.interview_id)
 
-    job_title = ""
-    job_id = None
-    if interview_context:
-        job_id = interview_context.get("job_id")
-        job = await data_store.get_job(job_id)
-        job_title = job.get("title", "") if job else ""
-    else:
-        if candidate.get("applications"):
-            app = candidate.get("applications", [])[0]
-            job_id = app.get("job_id")
-            job = await data_store.get_job(job_id)
-            job_title = job.get("title", "") if job else ""
+    job_id, job_title = await _resolve_job(payload.job_id, interview_context, candidate)
 
     identity = identity.merged_with(payload.hr_email or payload.reply_to_email, payload.hr_name)
     recipient_email = candidate.get("email", "").strip()
@@ -967,6 +990,7 @@ async def send_communication_email_multipart(
     body: str = Form(...),
     email_type: str = Form(""),
     decision: str = Form(""),
+    job_id: int | None = Form(None),
     interview_id: int | None = Form(None),
     sender_name: str = Form(""),
     reply_to_email: str = Form(""),
@@ -983,18 +1007,7 @@ async def send_communication_email_multipart(
     if interview_id is not None:
         interview_context = await data_store.get_interview(interview_id)
 
-    job_title = ""
-    job_id = None
-    if interview_context:
-        job_id = interview_context.get("job_id")
-        job = await data_store.get_job(job_id)
-        job_title = job.get("title", "") if job else ""
-    else:
-        if candidate.get("applications"):
-            app = candidate.get("applications", [])[0]
-            job_id = app.get("job_id")
-            job = await data_store.get_job(job_id)
-            job_title = job.get("title", "") if job else ""
+    job_id, job_title = await _resolve_job(job_id, interview_context, candidate)
 
     identity = identity.merged_with(hr_email or reply_to_email, hr_name)
     recipient_email = candidate.get("email", "").strip()
@@ -1094,18 +1107,7 @@ async def save_communication_draft(
     if payload.interview_id is not None:
         interview_context = await data_store.get_interview(payload.interview_id)
 
-    job_title = ""
-    job_id = None
-    if interview_context:
-        job_id = interview_context.get("job_id")
-        job = await data_store.get_job(job_id)
-        job_title = job.get("title", "") if job else ""
-    else:
-        if candidate.get("applications"):
-            app = candidate.get("applications", [])[0]
-            job_id = app.get("job_id")
-            job = await data_store.get_job(job_id)
-            job_title = job.get("title", "") if job else ""
+    job_id, job_title = await _resolve_job(payload.job_id, interview_context, candidate)
 
     identity = identity.merged_with(payload.hr_email, payload.hr_name)
     result = await data_store.add_email_history(

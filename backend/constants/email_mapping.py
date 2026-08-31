@@ -36,6 +36,7 @@ STATUS_TO_EMAIL_LABEL = {
 
 EMAIL_TYPE_OPTIONS = [
     "Interview Invitation",
+    "AI Interview Invitation",
     "Selection",
     "Rejection",
     "Hold Notification",

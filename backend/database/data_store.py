@@ -38,6 +38,30 @@ def _candidate_model_data(payload: CandidateCreate) -> dict:
     }
 
 
+# Matches Skill.name's String(120). A value longer than the column aborts the
+# INSERT, and with it the whole job save.
+SKILL_NAME_MAX_LENGTH = 120
+
+# A skill is a term ("Python", "Amazon Web Services", "CI/CD"), not a sentence.
+# Job qualifications and requirements are collected as free-text bullets in the
+# UI -- "Bachelor's degree in Computer Science, Information Technology, ... or a
+# related field." -- and those were being inserted into the skills taxonomy
+# verbatim, which is both wrong and too long for the column.
+SKILL_NAME_MAX_WORDS = 6
+
+
+def _is_skill_name(value: str) -> bool:
+    """Is this a skill term, or a line of prose that landed in a skills list?
+
+    Filtered here rather than by dropping `qualifications`/`requirements` from
+    _job_skill_names(), because a recruiter does sometimes type a genuine skill
+    into those boxes -- this keeps "Python" and discards the degree sentence.
+    """
+    if len(value) > SKILL_NAME_MAX_LENGTH:
+        return False
+    return len(value.split()) <= SKILL_NAME_MAX_WORDS
+
+
 def _job_skill_names(payload: JobCreate) -> list[str]:
     return (
         list(payload.preferred_skills)
@@ -135,10 +159,10 @@ class RecruitmentDataStore:
         for name in skill_names:
             t = name.strip()
             k = t.lower()
-            if t and k not in seen:
+            if t and k not in seen and _is_skill_name(t):
                 seen.add(k)
                 cleaned.append(t)
-                
+
         result = []
         for name in cleaned:
             stmt = select(Skill).where(Skill.name.ilike(name))
@@ -476,9 +500,37 @@ class RecruitmentDataStore:
             if app.status in invalid_statuses:
                 raise ValueError(f"Cannot schedule interview for application with status '{app.status}'")
             
-            iv = Interview(**payload)
+            # A "Next Round" decision pre-creates a placeholder interview for
+            # this application -- right round number, no date, no time, nothing
+            # to attend. Scheduling is what fills that row in. Inserting a
+            # second row instead leaves the placeholder stranded in the list as
+            # a duplicate that can never be scheduled or cancelled.
+            placeholder_stmt = (
+                select(Interview)
+                .where(
+                    Interview.application_id == application_id,
+                    or_(Interview.date == "", Interview.date.is_(None)),
+                    Interview.status.notin_(["Cancelled", "Completed", "PASS", "FAIL"]),
+                )
+                .order_by(Interview.round_number, Interview.id)
+                .limit(1)
+            )
+            placeholder_res = await session.execute(placeholder_stmt)
+            iv = placeholder_res.scalars().first()
+            if iv is not None:
+                # round_number is deliberately not in the payload: the
+                # placeholder already knows which round of this application it
+                # is, while `round` is the human name the recruiter just chose
+                # ("Technical" rather than "Round 2") and should win.
+                for key, value in payload.items():
+                    if key in {"application_id", "candidate_id"}:
+                        continue
+                    setattr(iv, key, value)
+                iv.status = payload.get("status") or "Scheduled"
+            else:
+                iv = Interview(**payload)
+                session.add(iv)
             iv.invitation_email_status = "pending"
-            session.add(iv)
             await session.flush()
             
             stmt = select(Candidate).where(Candidate.id == iv.candidate_id)

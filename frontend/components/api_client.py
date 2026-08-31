@@ -490,7 +490,10 @@ def send_communication_email(payload):
 
 def send_communication_email_with_attachment(payload, uploaded_file):
     try:
-        data = {k: str(v) if v is not None else "" for k, v in payload.items()}
+        # Drop None rather than sending "" -- the multipart endpoint types
+        # job_id/interview_id as `int | None`, and an empty string fails that
+        # validation instead of falling back to the Form default.
+        data = {k: str(v) for k, v in payload.items() if v is not None}
         files = {"file": (uploaded_file.name, uploaded_file.getvalue(), uploaded_file.type)}
         resp = httpx.post(f"{API_URL}/communications/send-multipart", data=data, files=files, timeout=SEND_TIMEOUT_SECONDS)
         if resp.status_code == 200:
@@ -692,16 +695,30 @@ def clear_employees_cache():
     get_dashboard_data_batched.clear()
 
 
+def _error_payload(resp, fallback):
+    """Turn a failed response into {"error": <reason>} so the UI can show why.
+
+    Returning a bare None threw away the server's explanation -- a job that
+    failed to save reported only "Failed to save job posting.", with the real
+    cause visible nowhere but the backend log.
+    """
+    try:
+        detail = resp.json().get("detail")
+    except Exception:
+        detail = None
+    return {"error": detail or f"{fallback} (HTTP {resp.status_code})"}
+
+
 def create_job(payload):
     try:
         resp = httpx.post(f"{API_URL}/jobs", json=payload)
         if resp.status_code == 200:
             clear_jobs_cache()
             return resp.json()
-        return None
+        return _error_payload(resp, "The server rejected the job posting.")
     except Exception as e:
         logger.error(f"Error creating job: {e}")
-        return None
+        return {"error": str(e)}
 
 
 # --- Candidate Shortlist Endpoints ---
@@ -786,19 +803,23 @@ def clone_job(job_id):
 def generate_jd(payload):
     try:
         resp = httpx.post(f"{API_URL}/jobs/generate-jd", json=payload, timeout=250.0)
-        return resp.json() if resp.status_code == 200 else None
+        if resp.status_code == 200:
+            return resp.json()
+        return _error_payload(resp, "AI generation failed.")
     except Exception as e:
         logger.error(f"Error generating JD: {e}")
-        return None
+        return {"error": str(e)}
 
 def upload_and_generate_jd(file_bytes, filename):
     try:
         files = {"file": (filename, file_bytes, "application/octet-stream")}
         resp = httpx.post(f"{API_URL}/jobs/upload-and-generate", files=files, timeout=250.0)
-        return resp.json() if resp.status_code == 200 else None
+        if resp.status_code == 200:
+            return resp.json()
+        return _error_payload(resp, "AI generation failed.")
     except Exception as e:
         logger.error(f"Error generating JD from document: {e}")
-        return None
+        return {"error": str(e)}
 
 def regenerate_jd(job_id, raw_text, current_draft):
     try:

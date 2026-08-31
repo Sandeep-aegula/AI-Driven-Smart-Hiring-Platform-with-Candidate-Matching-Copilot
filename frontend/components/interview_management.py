@@ -4,6 +4,7 @@ import pandas as pd
 
 from frontend.components import api_client
 from frontend.services.cache import get_candidates_cached, get_jobs_cached, get_candidate_cached
+from backend.schemas.entities import AI_INTERVIEW_ROUND, default_duration_for_round
 
 def _init_state():
     if "interview_view" not in st.session_state:
@@ -25,7 +26,7 @@ def _render_list_view():
     
     col1, col2, col3, col4 = st.columns(4)
     with col1:
-        status_filter = st.selectbox("Status", ["All", "Scheduled", "Feedback Logged", "Completed", "Cancelled"])
+        status_filter = st.selectbox("Status", ["All", "Unscheduled", "Scheduled", "Feedback Logged", "Completed", "Cancelled"])
     with col2:
         round_filter = st.selectbox("Round", ["All", "HR Screen", "Technical", "Coding", "Behavioral", "System Design", "Managerial", "AI Interview"])
     with col3:
@@ -177,7 +178,16 @@ def _render_schedule_view():
         with col2:
             date = st.date_input("Date *", min_value=datetime.date.today())
             time = st.time_input("Time *", value=datetime.time(10, 0))
-            duration = st.number_input("Duration (mins) *", value=60, step=15)
+            # An AI Interview is a short automated voice screen, not an
+            # hour-long panel slot -- default it to minutes and step by 1 so
+            # the 15-minute step can't drag it back up to an hour.
+            _is_ai_round = iv_round == AI_INTERVIEW_ROUND
+            duration = st.number_input(
+                "Duration (mins) *",
+                min_value=1,
+                value=default_duration_for_round(iv_round),
+                step=1 if _is_ai_round else 15,
+            )
             timezone = st.selectbox("Timezone", ["UTC", "America/New_York", "America/Los_Angeles", "Europe/London", "Asia/Kolkata"])
             
         link = st.text_input("Meeting Link (if Online)")
@@ -240,16 +250,86 @@ def _render_detail_view():
     t1, t2, t3 = st.tabs(["Schedule Info", "AI Questions", "Feedback & Decision"])
     
     with t1:
-        st.markdown(f"""
-        **Job**: {job_title}  
-        **Status**: {iv.get('status')}  
-        **Date**: {iv.get('date')}  
-        **Time**: {iv.get('time')} ({iv.get('timezone', 'UTC')})  
-        **Duration**: {iv.get('duration')} mins  
-        **Platform**: {iv.get('meeting_platform')}  
-        **Link**: [{iv.get('meeting_link')}]({iv.get('meeting_link')})  
-        **Interviewer(s)**: {iv.get('recruiter_name')}  
-        """)
+        st.markdown(f"**Job**: {job_title}")
+        # A round created by a "Next Round" decision arrives here with no date
+        # or time -- this tab is where it gets scheduled, so it has to be an
+        # editable form rather than a read-only summary. Going back to
+        # "Schedule New" for it is what produced duplicate rows.
+        unscheduled = not (iv.get("date") and iv.get("time"))
+        if unscheduled:
+            st.warning("This round has no date or time yet. Fill in the details below to schedule it.")
+
+        with st.form(f"schedule_info_{iv_id}"):
+            round_options = ["HR Screen", "Technical", "Coding", "Behavioral", "System Design", "Managerial", "AI Interview"]
+            stored_round = iv.get("round") or ""
+            # An auto-created round is named "Round 2" etc., which is not one of
+            # the offered names -- append it so the current value stays visible
+            # and is not silently rewritten on save.
+            if stored_round and stored_round not in round_options:
+                round_options = [stored_round] + round_options
+
+            c1, c2 = st.columns(2)
+            with c1:
+                new_round = st.selectbox("Round *", round_options, index=round_options.index(stored_round) if stored_round in round_options else 0)
+                type_options = ["Online", "Offline"]
+                new_type = st.selectbox("Type", type_options, index=type_options.index(iv.get("type")) if iv.get("type") in type_options else 0)
+                platform_options = ["Google Meet", "Zoom", "Microsoft Teams", "In-person"]
+                new_platform = st.selectbox("Meeting Platform", platform_options, index=platform_options.index(iv.get("meeting_platform")) if iv.get("meeting_platform") in platform_options else 0)
+                # Inside st.form, so new_round only updates on submit -- key
+                # the default off the round as it is stored today.
+                _stored_is_ai = stored_round == AI_INTERVIEW_ROUND
+                new_duration = st.number_input(
+                    "Duration (mins) *",
+                    min_value=1,
+                    value=int(iv.get("duration") or default_duration_for_round(stored_round)),
+                    step=1 if _stored_is_ai else 15,
+                )
+            with c2:
+                try:
+                    default_date = datetime.date.fromisoformat(iv.get("date") or "")
+                except ValueError:
+                    default_date = datetime.date.today() + datetime.timedelta(days=1)
+                new_date = st.date_input("Date *", value=default_date)
+                default_time = datetime.time(10, 0)
+                for fmt in ("%H:%M:%S", "%H:%M"):
+                    try:
+                        default_time = datetime.datetime.strptime(iv.get("time") or "", fmt).time()
+                        break
+                    except ValueError:
+                        continue
+                new_time = st.time_input("Time *", value=default_time)
+                tz_options = ["UTC", "America/New_York", "America/Los_Angeles", "Europe/London", "Asia/Kolkata"]
+                new_tz = st.selectbox("Timezone", tz_options, index=tz_options.index(iv.get("timezone")) if iv.get("timezone") in tz_options else 0)
+
+            new_link = st.text_input("Meeting Link (if Online)", value=iv.get("meeting_link") or "")
+            new_location = st.text_input("Location (if In-person)", value=iv.get("location") or "")
+            new_recruiter = st.text_input("Interviewer Name(s) (comma separated)", value=iv.get("recruiter_name") or "")
+            new_instructions = st.text_area("Instructions for Candidate", value=iv.get("instructions") or "")
+
+            if st.form_submit_button("Schedule This Round" if unscheduled else "Save Changes", type="primary"):
+                payload = {
+                    "date": new_date.isoformat(),
+                    "time": new_time.strftime("%H:%M"),
+                    "duration": int(new_duration),
+                    "round": new_round,
+                    "type": new_type,
+                    "meeting_platform": new_platform,
+                    "meeting_link": new_link,
+                    "location": new_location,
+                    "panel_members": [x.strip() for x in new_recruiter.split(",") if x.strip()],
+                    "recruiter_name": new_recruiter,
+                    "instructions": new_instructions,
+                    "timezone": new_tz,
+                    "status": "Scheduled",
+                }
+                if api_client.update_interview(iv_id, payload):
+                    st.toast("Round scheduled." if unscheduled else "Interview updated.", icon="✅")
+                    api_client.clear_interviews_cache()
+                    st.rerun()
+                else:
+                    st.error("Failed to save the interview schedule.")
+
+        st.caption(f"Status: {iv.get('status')}")
         
     with t2:
         st.markdown("Generate targeted interview questions based on the candidate's resume and job requirements.")

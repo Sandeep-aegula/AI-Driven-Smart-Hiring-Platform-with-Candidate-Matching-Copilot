@@ -26,8 +26,14 @@ _EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # relies on {{candidate_name}} / {{job_title}} templates, so braces are left alone.
 _PLACEHOLDER_PATTERN = re.compile(r"\[([^\[\]\n]{1,80})\]")
 
+# Any closing the model might write. A sign-off missing from this list is not
+# stripped, so the platform signature lands underneath it and the candidate gets
+# two of them -- "Warmly," was exactly that case.
 _SIGN_OFF_PATTERN = re.compile(
-    r"^\s*(best regards|kind regards|warm regards|regards|sincerely|thanks and regards|thank you and regards)\s*,?\s*$",
+    r"^\s*(best regards|kind regards|warm regards|warm wishes|warmly|best wishes|"
+    r"all the best|regards|sincerely|yours sincerely|yours faithfully|yours truly|"
+    r"respectfully|cordially|many thanks|thanks and regards|thank you and regards|"
+    r"thanks|thank you|best)\s*,?\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -120,6 +126,37 @@ def _clean(value: Any) -> str:
 def is_valid_email(value: str | None) -> bool:
     address = parseaddr(_clean(value))[1]
     return bool(address) and bool(_EMAIL_PATTERN.match(address))
+
+
+# Reserved by RFC 2606 / RFC 6761 precisely so they can never resolve. An
+# address in one of these is syntactically fine and permanently
+# undeliverable -- SMTP accepts the message and it bounces later, which is
+# why storing one looked like it worked right up until nobody got the mail.
+_UNDELIVERABLE_DOMAINS = (
+    "example.com", "example.org", "example.net",
+    "example", "invalid", "test", "localhost", "local",
+)
+
+
+def is_deliverable_email(value: str | None) -> bool:
+    """Valid syntax AND not a reserved placeholder domain."""
+    if not is_valid_email(value):
+        return False
+    domain = parseaddr(_clean(value))[1].rsplit("@", 1)[-1].lower()
+    if domain in _UNDELIVERABLE_DOMAINS:
+        return False
+    return not any(domain.endswith("." + tld) for tld in _UNDELIVERABLE_DOMAINS)
+
+
+def usable_email_or_blank(value: str | None) -> str:
+    """The address if mail could actually reach it, otherwise "".
+
+    Blank is deliberately preferred over a synthesised placeholder: an
+    empty field shows up as a candidate who needs an address, whereas a
+    fabricated one silently swallows every email sent to them.
+    """
+    address = parseaddr(_clean(value))[1]
+    return address.lower() if is_deliverable_email(address) else ""
 
 
 def resolve_sender_email(hr_email: str | None = None) -> str:

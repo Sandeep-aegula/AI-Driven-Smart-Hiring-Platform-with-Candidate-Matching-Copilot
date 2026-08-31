@@ -76,6 +76,13 @@ let tornDown = false;
 let els = null; // cached DOM refs into the portaled overlay
 let fullscreenEntered = false;   // the full-screen gate has been passed
 let gateDismissed = false;       // the candidate has pressed Start Interview
+// Is anything currently driving the question on screen? questionActive is
+// true from the moment a question starts being spoken until its answer is
+// finalized; answerInFlight covers the gap after that while Python is
+// evaluating. If BOTH are false while a question is still on screen, nothing
+// will ever move the interview forward again -- see onRender's stall check.
+let questionActive = false;
+let answerInFlight = false;
 let pendingQuestionText = null;
 
 function waveBarsHtml(cls) {
@@ -544,6 +551,8 @@ function setQuestionText(text) {
 const POST_SPEECH_SETTLE_MS = 600;
 
 function speakQuestion(text) {
+  questionActive = true;
+  answerInFlight = false;
   setState("speaking", "Speaking");
   setQuestionText(text);
   els.responseLabel.innerHTML = "Your Response";
@@ -694,6 +703,8 @@ function checkSilence() {
 }
 
 function finalizeAnswer(text) {
+  questionActive = false;
+  answerInFlight = true;
   clearInterval(silenceTimer);
   silenceTimer = "done";
   try { recognition && recognition.stop(); } catch (e) {}
@@ -710,6 +721,19 @@ function teardown() {
   try { window.speechSynthesis.cancel(); } catch (e) {}
   try { recognition && recognition.stop(); } catch (e) {}
   if (silenceTimer && silenceTimer !== "done") clearInterval(silenceTimer);
+  // Nothing is driving the interview any more. Reset the gates too: teardown
+  // is not always final -- the "Try Again" retry path tears the overlay down
+  // to show a normal Streamlit button and then renders this component again
+  // on the SAME question. Leaving gateDismissed/fullscreenEntered set meant
+  // it came back to a dead screen with no mic and no timers; leaving them
+  // clear brings the candidate back through the full-screen + Start gate,
+  // whose click is also the user gesture Chrome needs before it will speak
+  // or re-enter full-screen.
+  questionActive = false;
+  answerInFlight = false;
+  gateDismissed = false;
+  fullscreenEntered = false;
+  pendingQuestionText = null;
   exitFullscreenSafely();
   removeOverlay();
 }
@@ -726,6 +750,12 @@ function onRender(args) {
 
   if (args.stop) { teardown(); return; }
 
+  // We are being rendered live again, so whatever tore the overlay down
+  // earlier (an abort, or the retry path) is over. Without clearing this,
+  // startListening() would return immediately forever and the interview
+  // could never continue past the question it failed on.
+  tornDown = false;
+
   buildOverlay();
 
   if (args.completed) {
@@ -735,8 +765,17 @@ function onRender(args) {
 
   renderProgress(args.question_index, args.total_questions);
 
-  if (args.question_index !== lastHandledIndex) {
+  const isNewQuestion = args.question_index !== lastHandledIndex;
+  // Same question as last render, but neither the speak/listen cycle nor an
+  // in-flight answer is running: nothing will ever advance the interview
+  // from here (no mic, no silence timer, so not even the no-answer timeout
+  // can fire). This is what left the interview frozen on one question after
+  // a failed answer submission. Re-ask it instead of sitting on a dead screen.
+  const isStalled = !isNewQuestion && !questionActive && !answerInFlight;
+
+  if (isNewQuestion || isStalled) {
     lastHandledIndex = args.question_index;
+    answerInFlight = false;
     if (silenceTimer && silenceTimer !== "done") clearInterval(silenceTimer);
     try { recognition && recognition.stop(); } catch (e) {}
     if (gateDismissed) {

@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 
-from sqlalchemy import select, desc
+from sqlalchemy import or_, select, desc
 from sqlalchemy.orm import selectinload
 
 from backend.database.session import get_db_session
@@ -268,15 +268,20 @@ async def record_interview_decision(
                     application.candidate.status = "Interview Scheduled"
 
                 # Automatically create next interview record (as requested or leave pending)
-                next_interview = Interview(
-                    candidate_id=application.candidate_id,
-                    application_id=application.id,
-                    job_id=application.job_id,
-                    round_number=interview.round_number + 1,
-                    round=f"Round {interview.round_number + 1}",
-                    status="Scheduled"
-                )
-                session.add(next_interview)
+                next_interview = await _pending_next_round(session, application.id, interview.round_number + 1)
+                if next_interview is None:
+                    next_interview = Interview(
+                        candidate_id=application.candidate_id,
+                        application_id=application.id,
+                        job_id=application.job_id,
+                        round_number=interview.round_number + 1,
+                        round=f"Round {interview.round_number + 1}",
+                        # Placeholder: it carries no date, time or meeting link
+                        # yet. Calling that "Scheduled" is what made the pipeline
+                        # look complete while the candidate had nothing to attend.
+                        status="Unscheduled"
+                    )
+                    session.add(next_interview)
                 await session.flush()
                 
                 comm = Communication(
@@ -317,15 +322,17 @@ async def record_interview_decision(
             if application.candidate:
                 application.candidate.status = "Interview Scheduled"
 
-            next_interview = Interview(
-                candidate_id=application.candidate_id,
-                application_id=application.id,
-                job_id=application.job_id,
-                round_number=interview.round_number + 1,
-                round=f"Round {interview.round_number + 1}",
-                status="Scheduled"
-            )
-            session.add(next_interview)
+            next_interview = await _pending_next_round(session, application.id, interview.round_number + 1)
+            if next_interview is None:
+                next_interview = Interview(
+                    candidate_id=application.candidate_id,
+                    application_id=application.id,
+                    job_id=application.job_id,
+                    round_number=interview.round_number + 1,
+                    round=f"Round {interview.round_number + 1}",
+                    status="Unscheduled"
+                )
+                session.add(next_interview)
             await session.flush()
             
             comm = Communication(
@@ -360,6 +367,27 @@ async def record_interview_decision(
             "decision": decision,
             "status": application.status,
         }
+
+
+async def _pending_next_round(session, application_id: int, round_number: int) -> Interview | None:
+    """The unscheduled placeholder for this round, if one already exists.
+
+    Logging "Next Round" twice on the same interview -- a double click, a
+    re-submitted decision -- otherwise stacks up a second identical dateless
+    row that nothing will ever schedule or clear.
+    """
+    stmt = (
+        select(Interview)
+        .where(
+            Interview.application_id == application_id,
+            Interview.round_number == round_number,
+            or_(Interview.date == "", Interview.date.is_(None)),
+            Interview.status.notin_(["Cancelled", "Completed", "PASS", "FAIL"]),
+        )
+        .order_by(Interview.id)
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalars().first()
 
 
 async def _required_documents_verified(onboarding: Onboarding) -> tuple[bool, int, int]:

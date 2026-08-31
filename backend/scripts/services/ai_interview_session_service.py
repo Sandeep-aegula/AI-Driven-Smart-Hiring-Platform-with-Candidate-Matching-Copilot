@@ -43,6 +43,15 @@ EVALUATION_SCHEMA = {
     "required": list(_SCORE_FIELDS),
 }
 
+DECISION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "result": {"type": "string", "enum": ["PASS", "FAIL"]},
+        "summary": {"type": "string"},
+    },
+    "required": ["result", "summary"],
+}
+
 COMBINED_SCHEMA = {
     "type": "object",
     "properties": {
@@ -169,6 +178,24 @@ def _avg_score(evaluation: dict | None) -> float | None:
     return sum(scores) / len(scores) if scores else None
 
 
+# The average mark, across every answer that could be scored, that a
+# candidate needs to pass. The per-answer rubric puts 4-6 at "an average
+# answer" and 7-10 at "strong and specific", so this sits at the top of
+# average rather than demanding a strong showing on every question.
+PASS_MARK = 6.0
+
+
+def _mean_score(qa_history: list[dict]) -> float | None:
+    """Mean of the per-answer averages, ignoring answers that never scored.
+
+    An evaluation that failed is skipped rather than counted as zero -- a
+    broken evaluator must not read as a bad interview.
+    """
+    totals = [avg for avg in (_avg_score(qa.get("evaluation")) for qa in qa_history)
+              if avg is not None]
+    return sum(totals) / len(totals) if totals else None
+
+
 def _running_average(qa_history: list[dict]) -> float | None:
     """Average score across every answered question so far -- used to steer
     the next question's difficulty (see _difficulty_guidance)."""
@@ -200,20 +227,40 @@ def _difficulty_guidance(running_avg: float | None) -> str:
 # list takes over -- which is how a job-specific interview turned into generic
 # behavioural questions. Naming a different area each turn gives it a fresh
 # anchor instead of the same one.
+# (angle, whether a specific skill can sensibly be the subject of it). The
+# flag matters: pairing "explain your work to non-experts" with "the subject
+# must be AWS" is a contradiction, and the model resolves it by dropping the
+# subject -- which then looks like it ignored the instruction and costs a
+# pointless retry.
 _TOPIC_ROTATION = (
-    "a core technical skill this job requires, and how the candidate has applied it",
-    "the tools, systems or stack named in their resume, and how deeply they used them",
-    "a concrete problem from this role's day-to-day work and how they would approach it",
-    "how they check their own work is correct, and what they do when it is not",
-    "working with other people: handovers, disagreements, or explaining their work to non-experts",
-    "a decision they made under time pressure or with incomplete information",
-    "something on their resume that does not obviously match this job description",
-    "how they would spend their first month in this role",
+    ("a core technical skill this job requires, and how the candidate has applied it", True),
+    ("the tools, systems or stack named in their resume, and how deeply they used them", True),
+    ("a concrete problem from this role's day-to-day work and how they would approach it", True),
+    ("how they check their own work is correct, and what they do when it is not", True),
+    ("working with other people: handovers, disagreements, or explaining their work to non-experts", False),
+    ("a decision they made under time pressure or with incomplete information", False),
+    ("something on their resume that does not obviously match this job description", False),
+    ("how they would spend their first month in this role", False),
 )
 
 
-def _topic_for_turn(turn_index: int) -> str:
+def _topic_for_turn(turn_index: int) -> tuple[str, bool]:
     return _TOPIC_ROTATION[turn_index % len(_TOPIC_ROTATION)]
+
+
+# Templates for a fallback that still sounds like an interview for THIS job.
+# Reached only when the model has run out of usable suggestions -- before this
+# existed, exhausting the retries dropped the candidate straight into the
+# role-agnostic pool below, so one repetitive turn turned the rest of the
+# interview generic.
+_SKILL_FALLBACK_TEMPLATES = (
+    "Where have you used {skill}, and what was the trickiest part of it?",
+    "Walk me through a task where {skill} was the main thing you needed.",
+    "What is the hardest problem you have solved with {skill}?",
+    "If a teammate was new to {skill}, what would you warn them about first?",
+    "How did you get up to speed on {skill}, and what would you still like to get better at there?",
+    "Tell me about a time {skill} did not behave the way you expected.",
+)
 
 
 _FALLBACK_QUESTIONS = [
@@ -306,6 +353,138 @@ def _looks_like_same_question(first: str, second: str) -> bool:
     return smaller >= 3 and shared / smaller >= 0.5
 
 
+def _topic_keywords(questions: list[str], limit: int = 14) -> str:
+    """The subjects already covered, as bare keywords -- deliberately NOT the
+    questions themselves.
+
+    Listing prior questions verbatim under a "never repeat these" heading is
+    exactly what made a 1B model repeat them: the strings sit right there in
+    the context, so the most probable continuation IS one of them. (Observed
+    live: the model re-emitted the question it had just asked on four
+    consecutive attempts.) Keywords carry the same constraint without handing
+    it anything to copy. Enforcement never depended on the model anyway --
+    _is_duplicate_question is what actually rejects a repeat.
+
+    Most recent questions first, so the cap drops the oldest topics rather
+    than the ones the model is most likely to echo.
+    """
+    seen: list[str] = []
+    for question in reversed(questions):
+        for word in sorted(_content_words(_normalize_question(question))):
+            if word not in seen:
+                seen.append(word)
+    return ", ".join(seen[:limit]) if seen else "(nothing yet)"
+
+
+def _skill_anchors(job: dict, candidate: dict, resume: dict | None) -> list[str]:
+    """Concrete, nameable things a question can be anchored to: what the job
+    asks for first, then what the candidate claims.
+
+    Given an identical prompt every turn, a small model re-derives the same
+    "best" question and gets rejected as a duplicate. Naming a different
+    concrete skill each time is a much stronger nudge than the abstract topic
+    rotation alone.
+    """
+    raw: list = []
+    raw += list(job.get("requirements") or [])
+    raw += [s.get("name") if isinstance(s, dict) else s for s in (job.get("skills") or [])]
+    if resume:
+        raw += list(resume.get("skills") or [])
+    raw += [s.get("name") if isinstance(s, dict) else s for s in (candidate.get("skills") or [])]
+
+    anchors: list[str] = []
+    lowered: set[str] = set()
+    for item in raw:
+        text = " ".join(str(item or "").split())
+        if text and len(text) <= 60 and text.lower() not in lowered:
+            anchors.append(text)
+            lowered.add(text.lower())
+    return anchors
+
+
+def _singular(word: str) -> str:
+    """Crude de-pluralizer, enough for skill names.
+
+    Guarded on length so short names are left alone (AWS must not become "aw",
+    "js" must not become "j"), and on a double-s ending so "process" survives.
+    """
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def _subject_tokens(text: str) -> set[str]:
+    """Words in `text`, splitting on anything that is not alphanumeric, each
+    reduced to a singular form.
+
+    Deliberately not _content_words, which strips punctuation from *inside* a
+    word: that turns "FastAPI's" into "fastapis", so a question that plainly
+    named FastAPI did not register as having covered FastAPI, and the subject
+    was handed out again on the very next turn.
+
+    The singular step matters just as much: the skill is listed as "REST APIs"
+    but a question naturally says "REST API", and comparing those literally
+    reported a question that was squarely on subject as having ignored it --
+    which cost a whole extra generation each time it happened.
+    """
+    words = re.split(r"[^a-z0-9+#]+", _normalize_question(text))
+    return {_singular(word) for word in words if word}
+
+
+def _unused_anchors(anchors: list[str], asked: list[str]) -> list[str]:
+    """The anchors whose subject has not come up yet.
+
+    Rotating blindly through the skill list was not enough: the model anchored
+    two questions in a row on the same skill, and the duplicate guard let it
+    through because the two questions shared their subject but almost none of
+    their wording. Removing a subject from the pool once it has been asked
+    about stops that at the source rather than trying to detect it afterwards.
+    """
+    covered: set[str] = set()
+    for question in asked:
+        covered |= _subject_tokens(question)
+    fresh = []
+    for anchor in anchors:
+        words = _subject_tokens(anchor)
+        if words and not (words & covered):
+            fresh.append(anchor)
+    return fresh
+
+
+def _mentions_subject(question: str, subject: str) -> bool:
+    """Did the model actually ask about the subject it was told to ask about?
+
+    Asking a small model to "move to a different area" does not work -- it
+    keeps following the thread of the previous exchange, which is right there
+    in the prompt for the evaluation half of the same call. Naming a required
+    subject and then checking for it is the part that holds.
+    """
+    q = _normalize_question(question)
+    a = _normalize_question(subject)
+    if not a:
+        return False
+    if a in q:
+        return True
+    wanted = _subject_tokens(subject)
+    return bool(wanted) and wanted <= _subject_tokens(question)
+
+
+def _fallback_question(job: dict, candidate: dict, resume: dict | None, asked: list[str]) -> str | None:
+    """A question to use when the model keeps producing repeats: built from
+    this job's own skills where possible, generic only as a last resort."""
+    anchors = _skill_anchors(job, candidate, resume)
+    anchors = _unused_anchors(anchors, asked) + anchors
+    for template in _SKILL_FALLBACK_TEMPLATES:
+        for skill in anchors:
+            question = template.format(skill=skill)
+            if not _is_duplicate_question(question, asked):
+                return question
+    for question in _FALLBACK_QUESTIONS:
+        if not _is_duplicate_question(question, asked):
+            return question
+    return None
+
+
 async def evaluate_and_generate_next(
     job: dict, candidate: dict, resume: dict | None,
     question: str, answer_transcript: str, qa_history: list[dict],
@@ -328,7 +507,11 @@ async def evaluate_and_generate_next(
     # question (the one a model is most likely to echo back) was never on
     # the "don't repeat" list, which was causing back-to-back repeats.
     asked_questions = [qa.get("question", "") for qa in qa_history] + [question]
-    already_asked = "\n".join(f"- {q}" for q in asked_questions if q) or "(none yet)"
+    covered_topics = _topic_keywords(asked_questions)
+    all_anchors = _skill_anchors(job, candidate, resume)
+    # Fresh subjects first; the full list only as a backstop once every
+    # listed skill has already been asked about.
+    anchors = _unused_anchors(all_anchors, asked_questions) or all_anchors
     difficulty_guidance = _difficulty_guidance(_running_average(qa_history))
 
     # Roles with a pinned question set still get their answer evaluated
@@ -340,7 +523,22 @@ async def evaluate_and_generate_next(
         evaluation = await evaluate_answer(job, candidate, resume, question, answer_transcript)
         return {"evaluation": evaluation, "next_question": scripted_next}
 
-    def _build_prompt(extra_note: str = "") -> str:
+    def _anchor_for(attempt: int) -> str | None:
+        if not anchors or not _topic_for_turn(len(qa_history) + 1 + attempt)[1]:
+            return None
+        return anchors[attempt % len(anchors)]
+
+    def _build_prompt(attempt: int, anchor: str | None, extra_note: str = "") -> str:
+        # Every retry gets a different topic and a different concrete skill to
+        # anchor on. Re-sending the identical prompt (which is what used to
+        # happen) just asks the model to re-derive the same rejected question,
+        # so the retries each cost a full generation and changed nothing.
+        topic = _topic_for_turn(len(qa_history) + 1 + attempt)[0]
+        anchor_line = ""
+        if anchor:
+            anchor_line = (
+                f"- THE SUBJECT OF THE QUESTION MUST BE: {anchor}. The question has to name {anchor} explicitly.\n"
+            )
         return f"""You are conducting a short, spoken screening interview for this role.
 
 JOB DESCRIPTION:
@@ -355,15 +553,15 @@ CANDIDATE'S ANSWER (transcribed from speech, may contain minor transcription err
 Recent exchange(s) for context:
 {history_text}
 
-Questions already asked (never repeat one of these, including the one just asked above):
-{already_asked}
+TOPICS ALREADY COVERED in this interview (the next question must not be about any of these):
+{covered_topics}
 
 TASK 1: Rate the candidate's answer above internally on a 0-10 scale for each of: relevance, correctness, job_relevance, skill_demonstration, completeness.
 
 {_SCORING_RULES}
 
 TASK 2: Generate ONE new interview question that continues the interview. Rules:
-- THIS QUESTION MUST BE ABOUT: {_topic_for_turn(len(qa_history) + 1)}
+{anchor_line}- ANGLE TO TAKE: {topic}
 {difficulty_guidance}
 - Specific to this job description and/or this candidate's resume.
 - Short and direct (one sentence), quick to answer out loud.
@@ -376,9 +574,14 @@ Respond ONLY with strict JSON in this shape:
 
     last_evaluation: dict = {}
     extra_note = ""
+    off_subject_misses = 0
+    rejected: list[str] = []
     # Several attempts: the model occasionally echoes an already-asked
-    # question despite the instruction, so on a detected duplicate we retry
-    # with an explicit callout naming the rejected question.
+    # question despite the instruction. Each retry re-prompts with a
+    # different topic and a different skill anchor (see _build_prompt), so an
+    # attempt is a genuinely new question rather than a re-roll of the same
+    # one -- retrying an identical prompt reliably produced the identical
+    # rejected question.
     for attempt in range(4):
         try:
             # retries=0: this outer loop already retries up to 4 times on its
@@ -388,7 +591,8 @@ Respond ONLY with strict JSON in this shape:
             # this call sits behind OLLAMA_SEMAPHORE now, where a queued-up
             # request already eats into the timeout budget before it even
             # starts generating.
-            raw = await _ollama_generate(_build_prompt(extra_note), system="You are a concise technical interviewer and a strict but fair evaluator. Output valid JSON only.", retries=0, schema=COMBINED_SCHEMA)
+            anchor = _anchor_for(attempt)
+            raw = await _ollama_generate(_build_prompt(attempt, anchor, extra_note), system="You are a concise technical interviewer and a strict but fair evaluator. Output valid JSON only.", retries=0, schema=COMBINED_SCHEMA)
             data = _parse_json(raw)
             evaluation = data.get("evaluation") or {}
             if _is_flat_zero(evaluation) and _is_substantive(answer_transcript):
@@ -405,19 +609,56 @@ Respond ONLY with strict JSON in this shape:
             continue
 
         last_evaluation = evaluation
+
         if not _is_duplicate_question(next_question, asked_questions):
-            return {"evaluation": evaluation, "next_question": next_question}
+            if anchor is None or _mentions_subject(next_question, anchor):
+                return {"evaluation": evaluation, "next_question": next_question}
+
+            # Non-repeating, but not about the subject it was told to cover:
+            # in practice it has carried on the previous question's thread.
+            # Worth one more attempt (which names a different subject) for the
+            # sake of topic variety -- but it IS a usable question, so take it
+            # rather than spending every attempt and ending on a template.
+            off_subject_misses += 1
+            logger.warning("AI Interview: question ignored its assigned subject %r: %r", anchor, next_question)
+            if off_subject_misses >= 2:
+                return {"evaluation": evaluation, "next_question": next_question}
+            extra_note = (
+                "- Your previous suggestion was about the wrong thing. Ask about the "
+                "required subject named above.\n"
+            )
+            continue
+
+        # The model has re-proposed something already asked. If it offers the
+        # very same rejected text again, it is stuck and further attempts will
+        # not shake it loose -- they only cost another full generation each.
+        # Observed on a job with no description and five bare skill tags: two
+        # turns spent all four attempts re-emitting an earlier question, at
+        # ~50s a turn, before reaching the fallback they were always going to
+        # reach. Go there now instead.
+        if any(_normalize_question(next_question) == _normalize_question(r) for r in rejected):
+            logger.warning("AI Interview: model re-offered a rejected question, using a fallback now.")
+            break
+        rejected.append(next_question)
 
         logger.warning("AI Interview: generated a duplicate/near-duplicate question, retrying: %r", next_question)
-        extra_note = f'- Your last suggestion, "{next_question}", was too similar to one already asked -- pick a different topic entirely.\n'
+        # The rejected question is deliberately NOT quoted back. Repeating the
+        # exact string we don't want is how the old note kept the model locked
+        # onto it -- every retry added another copy of it to the context.
+        extra_note = (
+            "- Your previous suggestion repeated a question that has already been asked. "
+            "Ask about something completely different this time: a different skill, a "
+            "different part of the job, or a different kind of situation.\n"
+        )
 
     # Hard guarantee: never send the candidate a repeat, even in the worst
-    # case where the model keeps echoing prior questions. Fall back to a
-    # role-agnostic question the model hasn't (and can't have) produced.
-    for fallback_q in _FALLBACK_QUESTIONS:
-        if not _is_duplicate_question(fallback_q, asked_questions):
-            logger.warning("AI Interview: exhausted retries, using a fallback question instead of risking a repeat.")
-            return {"evaluation": last_evaluation, "next_question": fallback_q}
+    # case where the model keeps echoing prior questions. Prefers a question
+    # built from this job's own skills, so an unhelpful model costs the
+    # candidate a less tailored question rather than a generic one.
+    fallback_q = _fallback_question(job, candidate, resume, asked_questions)
+    if fallback_q:
+        logger.warning("AI Interview: exhausted retries, using a fallback question instead of risking a repeat.")
+        return {"evaluation": last_evaluation, "next_question": fallback_q}
 
     raise RuntimeError("Unable to generate a non-repeating next question.")
 
@@ -552,18 +793,43 @@ decide a final result of exactly "PASS" or "FAIL".
 Respond ONLY with strict JSON: {{"result": "PASS", "summary": "one short internal paragraph explaining why"}}
 ("result" must be exactly "PASS" or "FAIL")
 """
+    mean = _mean_score(qa_history)
+
+    model_result = ""
+    summary = ""
     try:
-        raw = await _ollama_generate(prompt, system="You are a fair, consistent hiring-screen decision maker. Output valid JSON only.")
+        raw = await _ollama_generate(prompt, system="You are a fair, consistent hiring-screen decision maker. Output valid JSON only.", schema=DECISION_SCHEMA)
         data = _parse_json(raw)
-        result = str(data.get("result", "")).strip().upper()
-        if result not in {"PASS", "FAIL"}:
-            # Fall back to a simple average-score threshold if the model didn't
-            # follow the exact PASS/FAIL contract.
-            result = _fallback_result(qa_history)
-        return {"result": result, "summary": data.get("summary", "")}
+        model_result = str(data.get("result", "")).strip().upper()
+        summary = str(data.get("summary", "") or "").strip()
     except Exception:
-        logger.exception("AI Interview: final decision failed")
-        return {"result": _fallback_result(qa_history), "summary": "AI decision unavailable; used fallback scoring."}
+        logger.exception("AI Interview: final decision call failed; deciding on the marks alone.")
+
+    if mean is not None:
+        # The marks decide. They are produced one answer at a time against an
+        # explicit rubric and a constrained schema; the verdict above is a
+        # single free-form judgement over the whole transcript. Letting the
+        # latter override the former is what failed a candidate who scored
+        # 7.2 out of 10 on every question.
+        result = "PASS" if mean >= PASS_MARK else "FAIL"
+        if model_result in {"PASS", "FAIL"} and model_result != result:
+            logger.warning(
+                "AI Interview: model called it %s but the marks average %.2f against a %.1f pass mark; keeping %s.",
+                model_result, mean, PASS_MARK, result,
+            )
+    else:
+        # Nothing could be scored at all, so there are no marks to stand on.
+        result = model_result if model_result in {"PASS", "FAIL"} else "FAIL"
+        logger.error("AI Interview: no answer could be scored; decision is not based on marks.")
+
+    return {
+        "result": result,
+        "summary": summary,
+        # Kept for auditing a verdict after the fact.
+        "mean_score": round(mean, 2) if mean is not None else None,
+        "pass_mark": PASS_MARK,
+        "model_result": model_result,
+    }
 
 
 def _fallback_result(qa_history: list[dict]) -> str:
@@ -572,11 +838,8 @@ def _fallback_result(qa_history: list[dict]) -> str:
     Answers whose evaluation failed are skipped rather than counted as zero:
     a broken evaluator should not read as a bad interview.
     """
-    if not qa_history:
-        return "FAIL"
-    totals = [avg for avg in (_avg_score(qa.get("evaluation")) for qa in qa_history)
-              if avg is not None]
-    if not totals:
+    mean = _mean_score(qa_history)
+    if mean is None:
         logger.error("AI Interview: no answer could be scored; decision is not based on marks.")
         return "FAIL"
-    return "PASS" if sum(totals) / len(totals) >= 6 else "FAIL"
+    return "PASS" if mean >= PASS_MARK else "FAIL"

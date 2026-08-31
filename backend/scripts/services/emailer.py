@@ -126,8 +126,11 @@ def _save_to_sent_folder(email: EmailMessage) -> bool:
         imap = imaplib.IMAP4_SSL("imap.gmail.com", 993)
         imap.login(settings.smtp_username, _normalize_smtp_password())
         
-        # Select the Sent folder (Gmail uses [Gmail]/Sent Mail)
-        imap.select('[Gmail]/Sent Mail')
+        # Gmail's Sent folder. imaplib does not quote mailbox names, and this
+        # one contains a space -- unquoted, Gmail answers "Could not parse
+        # command" and every sent email silently misses the Sent folder.
+        sent_folder = '"[Gmail]/Sent Mail"'
+        imap.select(sent_folder)
         
         # Prepare the email for appending
         # Add Sent date header
@@ -137,7 +140,7 @@ def _save_to_sent_folder(email: EmailMessage) -> bool:
         email_bytes = email.as_bytes()
         
         # Append to Sent folder
-        imap.append('[Gmail]/Sent Mail', '', imaplib.Time2Internaldate(time.time()), email_bytes)
+        imap.append(sent_folder, '', imaplib.Time2Internaldate(time.time()), email_bytes)
         
         imap.close()
         imap.logout()

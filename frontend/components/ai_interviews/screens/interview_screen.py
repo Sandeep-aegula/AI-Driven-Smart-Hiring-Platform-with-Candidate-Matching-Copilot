@@ -131,4 +131,22 @@ def render() -> None:
         refreshed = ai_api.get_session(session["id"])
         if refreshed:
             st.session_state["ai_iv_session"] = refreshed
+        else:
+            # The answer was already accepted and the session already advanced
+            # server-side -- this refresh GET is only a convenience, and it
+            # swallows its own errors (returns None on any failure). Falling
+            # through on None left session_state pointing at the question that
+            # was just answered, so the overlay re-rendered the SAME question
+            # index with nothing left to advance it: the interview sat there
+            # for good. Apply the advance the answer response already
+            # described instead of re-showing an answered question.
+            session["questions"][current_index] = {
+                **session["questions"][current_index],
+                "answer_transcript": transcript,
+            }
+            session["questions"].append(
+                {"question": response["next_question"], "answer_transcript": None, "evaluation": None}
+            )
+            session["current_index"] = current_index + 1
+            st.session_state["ai_iv_session"] = session
         st.rerun()
